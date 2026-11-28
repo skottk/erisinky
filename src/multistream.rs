@@ -1354,7 +1354,7 @@ impl<'a> MsEngine<'a> {
             a.seg[i].tile_start = tiles;
             tiles += sg.nrows.div_ceil(64);
         }
-        self.go(e, "k_gemm_sg4", &a, (1, tiles as usize, 1), 128);
+        self.go(e, self.eng.sg_kernel("k_gemm_sg4", "k_gemm_sg4_p"), &a, (1, tiles as usize, 1), 128);
     }
 
     fn lora_add_segs(&self, e: &Enc, segs: &[MsLoraSeg], m: usize, run_b: bool) {
@@ -1527,15 +1527,17 @@ impl<'a> MsEngine<'a> {
         };
         self.go(e, "k_tohalf", &tha, (E.div_ceil(1024), m * TOPK, 1), 256);
 
+        let sg8 = self.eng.sg_kernel("k_moe_sg8", "k_moe_sg8_p");
+        let sg4 = self.eng.sg_kernel("k_moe_sg4", "k_moe_sg4_p");
         let gu_cls: [(&str, usize); NTC_B] = [
-            ("k_moe_sg8", 256),
-            ("k_moe_sg4", 128),
+            (sg8, 256),
+            (sg4, 128),
             ("k_moe_dir_gu2", 128),
             ("k_moe_dir_gu1", 128),
         ];
         let dn_cls: [(&str, usize); NTC_B] = [
-            ("k_moe_sg8", 256),
-            ("k_moe_sg4", 128),
+            (sg8, 256),
+            (sg4, 128),
             ("k_moe_dir_dn2", 128),
             ("k_moe_dir_dn1", 128),
         ];

@@ -742,8 +742,8 @@ impl<'a> BatchEngine<'a> {
         let mut a = GemmHArgs { nseg: segs.len() as u32, t: t as u32, ..Default::default() };
         let mut tiles = 0u32;
         for (i, sg) in segs.iter().enumerate() { a.seg[i] = *sg; a.seg[i].tile_start = tiles; tiles += sg.nrows.div_ceil(64); }
-        if t > 64 { self.go(e, cls, "k_gemm_sg8", &a, (t.div_ceil(128), tiles as usize, 1), 256); }
-        else { self.go(e, cls, "k_gemm_sg4", &a, (1, tiles as usize, 1), 128); }
+        if t > 64 { self.go(e, cls, self.eng.sg_kernel("k_gemm_sg8", "k_gemm_sg8_p"), &a, (t.div_ceil(128), tiles as usize, 1), 256); }
+        else { self.go(e, cls, self.eng.sg_kernel("k_gemm_sg4", "k_gemm_sg4_p"), &a, (1, tiles as usize, 1), 128); }
     }
 
     pub(crate) fn ctrl_b(&self, e: &Enc, lw: &LoopW, jobs: &[(usize, u32, u32, u32)], t: usize, hout: &[u32]) {
@@ -758,8 +758,8 @@ impl<'a> BatchEngine<'a> {
         for (i, &(c, u, m, _)) in jobs.iter().enumerate() {
             ga.job[i] = CtrlGfJob { gain_w: lw.gain[c], forget_w: lw.forget[c], gh_off: d.gh[c], u_off: u, m_off: m, raw_off: d.gain_o[c], pad: [0; 2] };
         }
-        if t > 64 { self.go(e, C_CTRLA, "k_ctrl_gf", &ga, (t.div_ceil(128), jobs.len() * (E / 32), 1), 256); }
-        else { self.go(e, C_CTRLA, "k_ctrl_gf4", &ga, (1, jobs.len() * (E / 32), 1), 128); }
+        if t > 64 { self.go(e, C_CTRLA, self.eng.sg_kernel("k_ctrl_gf", "k_ctrl_gf_p"), &ga, (t.div_ceil(128), jobs.len() * (E / 32), 1), 256); }
+        else { self.go(e, C_CTRLA, self.eng.sg_kernel("k_ctrl_gf4", "k_ctrl_gf4_p"), &ga, (1, jobs.len() * (E / 32), 1), 128); }
         let mut a = CtrlBArgs { n: jobs.len() as u32, ..Default::default() };
         for (i, &(c, _, _, nw)) in jobs.iter().enumerate() {
             a.job[i] = CtrlBJob { u_off: d.gain_o[c], m_off: u32::MAX, g_off: 0, f_off: 0, out_off: 0, norm_w: nw, h_off: hout[i] as i32, nof32: 1 };
@@ -834,8 +834,18 @@ impl<'a> BatchEngine<'a> {
         self.go(e, C_TOPK, "k_moe_route4", &ra, (1, 1, 1), 1024);
         self.tohalf_gather(e, C_GATHER, d.fh, d.xgh, d.perm, t * TOPK);
 
-        let gu_cls: [(&str, usize); NTC_B] = [("k_moe_sg8", 256), ("k_moe_sg4", 128), ("k_moe_dir_gu2", 128), ("k_moe_dir_gu1", 128)];
-        let dn_cls: [(&str, usize); NTC_B] = [("k_moe_sg8", 256), ("k_moe_sg4", 128), ("k_moe_dir_dn2", 128), ("k_moe_dir_dn1", 128)];
+        let gu_cls: [(&str, usize); NTC_B] = [
+            (self.eng.sg_kernel("k_moe_sg8", "k_moe_sg8_p"), 256),
+            (self.eng.sg_kernel("k_moe_sg4", "k_moe_sg4_p"), 128),
+            ("k_moe_dir_gu2", 128),
+            ("k_moe_dir_gu1", 128),
+        ];
+        let dn_cls: [(&str, usize); NTC_B] = [
+            (self.eng.sg_kernel("k_moe_sg8", "k_moe_sg8_p"), 256),
+            (self.eng.sg_kernel("k_moe_sg4", "k_moe_sg4_p"), 128),
+            ("k_moe_dir_dn2", 128),
+            ("k_moe_dir_dn1", 128),
+        ];
 
         if self.skip.get() & (1 << C_GU) == 0 {
             for (c, &(name, tg)) in gu_cls.iter().enumerate() {
@@ -1034,8 +1044,8 @@ impl<'a> BatchEngine<'a> {
                     n_vocab: eng.n_vocab as u32, k: w.k, xh_off: d.fh, part_off: d.am_part,
                     b: b_len as u32, nvch: nvch as u32, vstart: 0, vcount: 0,
                 };
-                if b_len > 64 { self.go(&e, C_LMHEAD, "k_lmhead_argmax_sg8", &la, (b_len.div_ceil(128), nvch, 1), 256); }
-                else { self.go(&e, C_LMHEAD, "k_lmhead_argmax_sg4", &la, (1, nvch, 1), 128); }
+                if b_len > 64 { self.go(&e, C_LMHEAD, eng.sg_kernel("k_lmhead_argmax_sg8", "k_lmhead_argmax_sg8_p"), &la, (b_len.div_ceil(128), nvch, 1), 256); }
+                else { self.go(&e, C_LMHEAD, eng.sg_kernel("k_lmhead_argmax_sg4", "k_lmhead_argmax_sg4_p"), &la, (1, nvch, 1), 128); }
                 let aa = ArgmaxBatchArgs { part_off: d.am_part, nvch: nvch as u32, out_base: 0, pad: 0 };
                 self.go(&e, C_ARGMAX, "k_argmax_batch", &aa, (b_len, 1, 1), 128);
             }
@@ -1137,7 +1147,7 @@ impl<'a> BatchEngine<'a> {
                 qp_off: d.qp, rp_off: d.rp, sink_off: d.sink, mlo_off: d.pre_mlo, relbias_w: l.rel_bias,
                 seq_pos_off: self.ml.seq_pos, pad0: 0, pad1: 0, pad2: 0,
             };
-            self.go(e, C_ATTN, "k_attn_prefix_h", &pfa, ((b_len * 3).div_ceil(32), NKV, 1), 256);
+            self.go(e, C_ATTN, eng.sg_kernel("k_attn_prefix_h", "k_attn_prefix_h_p"), &pfa, ((b_len * 3).div_ceil(32), NKV, 1), 256);
             // Step 3: Private paged suffix attention + exact online softmax merge + sigmoid gate -> half agh
             self.go(e, C_COMB, "k_attn_suffix_paged_b", &pa_base, (NKV, b_len, 1), 128);
         } else {
@@ -1169,8 +1179,8 @@ impl<'a> BatchEngine<'a> {
             layer_slot: slot as u32, max_batch: self.max_batch as u32, convw_t_off: l.attn_post_conv_t,
             b: b_len as u32, seq_cs_off: self.ml.seq_cs, seq_pos_off: self.ml.seq_pos,
         };
-        if b_len > 64 { self.go(e, C_WO, "k_wo_post_sg8", &wo, (b_len.div_ceil(128), E / 64, 1), 256); }
-        else { self.go(e, C_WO, "k_wo_post_sg4", &wo, (1, E / 64, 1), 128); }
+        if b_len > 64 { self.go(e, C_WO, eng.sg_kernel("k_wo_post_sg8", "k_wo_post_sg8_p"), &wo, (b_len.div_ceil(128), E / 64, 1), 256); }
+        else { self.go(e, C_WO, eng.sg_kernel("k_wo_post_sg4", "k_wo_post_sg4_p"), &wo, (1, E / 64, 1), 128); }
         if block_start { blocks.push(cur); }
 
         // ---- 5. FFN input (depth mix + optional loop controller -> half fh)
@@ -1302,7 +1312,7 @@ impl<'a> BatchEngine<'a> {
         let next_tok = match sample {
             Some(sc) if !sc.greedy() => {
                 let mut smp = crate::sampler::Sampler::new(sc.temp, sc.top_k, sc.top_p, self.eng.softcap, sc.seed.wrapping_add(slot.id as u64 * 0x9E37_79B9_7F4A_7C15));
-                smp.sample(self.eng.logits())
+                smp.sample(&self.eng.logits())
             }
             _ => self.eng.token_at(p_len),
         };
@@ -1565,8 +1575,8 @@ impl<'a> BatchEngine<'a> {
                         n_vocab: eng.n_vocab as u32, k: w.k, xh_off: d.fh, part_off: d.am_part,
                         b: n_fin as u32, nvch: nvch as u32, vstart: 0, vcount: 0,
                     };
-                    if n_fin > 64 { self.go(&e, C_LMHEAD, "k_lmhead_argmax_sg8", &la, (n_fin.div_ceil(128), nvch, 1), 256); }
-                    else { self.go(&e, C_LMHEAD, "k_lmhead_argmax_sg4", &la, (1, nvch, 1), 128); }
+                    if n_fin > 64 { self.go(&e, C_LMHEAD, eng.sg_kernel("k_lmhead_argmax_sg8", "k_lmhead_argmax_sg8_p"), &la, (n_fin.div_ceil(128), nvch, 1), 256); }
+                    else { self.go(&e, C_LMHEAD, eng.sg_kernel("k_lmhead_argmax_sg4", "k_lmhead_argmax_sg4_p"), &la, (1, nvch, 1), 128); }
                     let aa = ArgmaxBatchArgs { part_off: d.am_part, nvch: nvch as u32, out_base: 0, pad: 0 };
                     self.go(&e, C_ARGMAX, "k_argmax_batch", &aa, (n_fin, 1, 1), 128);
                 }
@@ -1668,7 +1678,7 @@ impl<'a> BatchEngine<'a> {
             qp_off: d.qp, rp_off: d.rp, sink_off: d.sink, gate_off: d.gate, out_off: d.agh, relbias_w: l.rel_bias,
             pad0: 0, pad1: 0, pad2: 0,
         };
-        self.go(e, C_ATTN, "k_packed_attn_h", &aa, (pm.n_qtiles, NH, 1), 256);
+        self.go(e, C_ATTN, eng.sg_kernel("k_packed_attn_h", "k_packed_attn_h_p"), &aa, (pm.n_qtiles, NH, 1), 256);
 
         // 4. wo + packed postconv + ring state update
         self.gemm_h(e, C_WO, &[Engine::hseg(&l.wo, d.agh, d.wo_y)], t);

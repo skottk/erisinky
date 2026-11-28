@@ -142,7 +142,7 @@ pub fn run_kv_probe(
         p0 += t;
     }
     let pf_sec = t_pf.elapsed().as_secs_f64();
-    let first_tok = argmax_f32(eng.logits()) as u32;
+    let first_tok = argmax_f32(&eng.logits()) as u32;
     println!(
         "Prefill: {n} tokens in {pf_sec:.2}s ({:.0} tok/s)",
         n as f64 / pf_sec.max(1e-9)

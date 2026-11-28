@@ -372,6 +372,7 @@ fn interior_page_range(off: u64, len: u64, page: usize, map_len: usize) -> Optio
 /// Returns the total byte span advised.
 pub fn evict_offloaded_mmap(eng: &Engine, offload_mask: &[bool; N_PHYS]) -> u64 {
     let page = os_page_size();
+    let Some((map, map_len)) = eng.g.raw_map() else { return 0; };
     let mut advised = 0u64;
     for (ip, &off) in offload_mask.iter().enumerate() {
         if !off {
@@ -382,10 +383,10 @@ pub fn evict_offloaded_mmap(eng: &Engine, offload_mask: &[bool; N_PHYS]) -> u64 
             (l.gu.off, l.gu.expert_bytes * NEXP as u64),
             (l.dn.off, l.dn.expert_bytes * NEXP as u64),
         ] {
-            if let Some((start, end)) = interior_page_range(foff, nbytes, page, eng.g.map_len) {
+            if let Some((start, end)) = interior_page_range(foff, nbytes, page, map_len) {
                 let len = end - start;
                 unsafe {
-                    libc::madvise(eng.g.map.add(start) as *mut c_void, len, libc::MADV_DONTNEED);
+                    libc::madvise(map.add(start) as *mut c_void, len, libc::MADV_DONTNEED);
                 }
                 advised += len as u64;
             }
@@ -412,9 +413,12 @@ pub fn measure_ram(eng: &Engine, offload_mask: &[bool; N_PHYS]) -> RamStats {
     };
 
     let page = os_page_size();
-    let n_pages = eng.g.map_len / page;
+    let Some((map, map_len)) = eng.g.raw_map() else {
+        return RamStats { phys_footprint_mib, ..Default::default() };
+    };
+    let n_pages = map_len / page;
     let mut vec: Vec<libc::c_char> = vec![0; n_pages];
-    let rc = unsafe { libc::mincore(eng.g.map as *mut c_void, n_pages * page, vec.as_mut_ptr()) };
+    let rc = unsafe { libc::mincore(map as *mut c_void, n_pages * page, vec.as_mut_ptr()) };
     if rc != 0 {
         return RamStats { phys_footprint_mib, ..Default::default() };
     }
@@ -787,7 +791,10 @@ impl DiskExpertLoader {
     }
 
     pub fn new(eng: &Engine, n_threads: usize) -> std::io::Result<Self> {
-        let path = path_from_fd(eng.g.file.as_raw_fd())?;
+        let file = eng.g.file().ok_or_else(|| {
+            std::io::Error::new(std::io::ErrorKind::InvalidInput, "gguf has no backing file")
+        })?;
+        let path = path_from_fd(file.as_raw_fd())?;
         Self::new_with_path(eng, &path, n_threads)
     }
 
@@ -985,7 +992,8 @@ pub struct SsdCalibResult {
 /// Run a quick ~1-second raw `F_NOCACHE` multi-threaded `pread` calibration on the real GGUF
 /// across `1 / 2 / 4 / 6 / 8` threads and automatically select the fastest thread count.
 pub fn calibrate_ssd(eng: &Engine) -> SsdCalibResult {
-    let path = path_from_fd(eng.g.file.as_raw_fd()).expect("resolve GGUF path from fd");
+    let gfile = eng.g.file().expect("gguf has backing file");
+    let path = path_from_fd(gfile.as_raw_fd()).expect("resolve GGUF path from fd");
     let file = Arc::new(open_nocache_file(&path).expect("open GGUF with F_NOCACHE"));
     let (specs, alloc_bytes) = DiskExpertLoader::compute_specs(eng);
 
@@ -1204,7 +1212,7 @@ fn encode_layer_pre_moe(
             pad1: 0,
             pad2: 0,
         };
-        be.go(e, C_ATTN, "k_attn_prefix_h", &pfa, ((b_len * 3).div_ceil(32), NKV, 1), 256);
+        be.go(e, C_ATTN, eng.sg_kernel("k_attn_prefix_h", "k_attn_prefix_h_p"), &pfa, ((b_len * 3).div_ceil(32), NKV, 1), 256);
         be.go(e, C_COMB, "k_attn_suffix_paged_b", &pa_base, (NKV, b_len, 1), 128);
     } else {
         let nkeys_max = if is_swa { (max_pos + 1).min(EXT) } else { max_pos + 1 };
@@ -1242,9 +1250,9 @@ fn encode_layer_pre_moe(
         seq_pos_off: be.ml.seq_pos,
     };
     if b_len > 64 {
-        be.go(e, C_WO, "k_wo_post_sg8", &wo, (b_len.div_ceil(128), E / 64, 1), 256);
+        be.go(e, C_WO, eng.sg_kernel("k_wo_post_sg8", "k_wo_post_sg8_p"), &wo, (b_len.div_ceil(128), E / 64, 1), 256);
     } else {
-        be.go(e, C_WO, "k_wo_post_sg4", &wo, (1, E / 64, 1), 128);
+        be.go(e, C_WO, eng.sg_kernel("k_wo_post_sg4", "k_wo_post_sg4_p"), &wo, (1, E / 64, 1), 128);
     }
     if block_start {
         blocks.push(cur);
@@ -1316,10 +1324,12 @@ fn encode_layer_post_moe(
         }
     };
 
+    let sg8 = eng.sg_kernel("k_moe_sg8", "k_moe_sg8_p");
+    let sg4 = eng.sg_kernel("k_moe_sg4", "k_moe_sg4_p");
     let gu_cls: [(&str, usize); NTC_B] =
-        [("k_moe_sg8", 256), ("k_moe_sg4", 128), ("k_moe_dir_gu2", 128), ("k_moe_dir_gu1", 128)];
+        [(sg8, 256), (sg4, 128), ("k_moe_dir_gu2", 128), ("k_moe_dir_gu1", 128)];
     let dn_cls: [(&str, usize); NTC_B] =
-        [("k_moe_sg8", 256), ("k_moe_sg4", 128), ("k_moe_dir_dn2", 128), ("k_moe_dir_dn1", 128)];
+        [(sg8, 256), (sg4, 128), ("k_moe_dir_dn2", 128), ("k_moe_dir_dn1", 128)];
 
     if be.skip.get() & (1 << C_GU) == 0 {
         for (c, &(name, tg)) in gu_cls.iter().enumerate() {
@@ -1494,9 +1504,9 @@ fn encode_lmhead_sample(
                 vcount: 0,
             };
             if b_len > 64 {
-                be.go(e, C_LMHEAD, "k_lmhead_argmax_sg8", &la, (b_len.div_ceil(128), nvch, 1), 256);
+                be.go(e, C_LMHEAD, eng.sg_kernel("k_lmhead_argmax_sg8", "k_lmhead_argmax_sg8_p"), &la, (b_len.div_ceil(128), nvch, 1), 256);
             } else {
-                be.go(e, C_LMHEAD, "k_lmhead_argmax_sg4", &la, (1, nvch, 1), 128);
+                be.go(e, C_LMHEAD, eng.sg_kernel("k_lmhead_argmax_sg4", "k_lmhead_argmax_sg4_p"), &la, (1, nvch, 1), 128);
             }
             let aa = ArgmaxBatchArgs { part_off: d.am_part, nvch: nvch as u32, out_base, pad: 0 };
             be.go(e, C_ARGMAX, "k_argmax_batch", &aa, (b_len, 1, 1), 128);

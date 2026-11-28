@@ -2,7 +2,7 @@
 
 use crate::gguf::*;
 use crate::metal::*;
-use objc2_metal::{MTLBuffer, MTLCommandBuffer};
+use objc2_metal::{MTLBuffer, MTLCommandBuffer, MTLDevice};
 use std::cell::{Cell, RefCell};
 use std::os::unix::fs::FileExt;
 
@@ -64,9 +64,89 @@ pub struct Cx { e: Enc, cb: Option<CmdBuf> }
 pub static KV8: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 /// initial capacity (positions) of the K/V buffers; they grow with the context
 const KV_CAP0: usize = 64;
+/// Detected `cooperative_tensor` accumulator layout for the fp16 prefill register epilogues.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AccumLayout {
+    /// Apple10 / M5 neural accelerators: 4-element quads, `r+32` at `+16`.
+    Quad,
+    /// Apple7–9 / M1–M4 `simdgroup_matrix` lowering: 2-element pairs, `r+32` at `+8`.
+    Pair,
+    /// Unrecognized layout: falls back to `hgemm = false`.
+    Unsupported,
+}
+
+/// Pure classifier for `k_layout_sg` probe output (`32 * 64` `i32`s).
+pub fn classify_sg_layout(o: &[i32]) -> AccumLayout {
+    if o.len() < 32 * 64 { return AccumLayout::Unsupported; }
+    let quad_ok = (0..32).all(|t| {
+        if o[t * 64 + 63] != 32 { return false; }
+        let rt = |i: usize| (o[t * 64 + i] >> 16, o[t * 64 + i] & 0xffff);
+        for q in 0..8 {
+            let v0 = o[t * 64 + 4 * q];
+            let (r0, t0) = rt(4 * q);
+            if v0 < 0 || r0 % 4 != 0 || r0 >= 64 || t0 >= 16 { return false; }
+            for e in 1..4 { if rt(4 * q + e) != (r0 + e as i32, t0) { return false; } }
+            if q < 4 && (r0 >= 32 || rt(4 * q + 16) != (r0 + 32, t0)) { return false; }
+        }
+        true
+    });
+    if quad_ok { return AccumLayout::Quad; }
+    let pair_ok = (0..32).all(|t| {
+        if o[t * 64 + 63] != 32 { return false; }
+        let rt = |i: usize| (o[t * 64 + i] >> 16, o[t * 64 + i] & 0xffff);
+        for h in 0..2 {
+            for p in 0..8 {
+                let idx = h * 16 + 2 * p;
+                let v0 = o[t * 64 + idx];
+                let (r0, t0) = rt(idx);
+                if v0 < 0 || r0 % 2 != 0 || r0 >= 64 || t0 >= 16 { return false; }
+                if rt(idx + 1) != (r0 + 1, t0) { return false; }
+                if p < 4 && (r0 >= 32 || rt(idx + 8) != (r0 + 32, t0) || rt(idx + 9) != (r0 + 33, t0)) {
+                    return false;
+                }
+            }
+        }
+        true
+    });
+    if pair_ok { AccumLayout::Pair } else { AccumLayout::Unsupported }
+}
+
+/// Pure classifier for `k_layout_att` probe output (`256 * 64` `i32`s).
+pub fn classify_att_layout(o: &[i32]) -> AccumLayout {
+    if o.len() < 256 * 64 { return AccumLayout::Unsupported; }
+    let quad_ok = (0..256).all(|t| {
+        if o[t * 64 + 63] != 16 { return false; }
+        for q in 0..4 {
+            let v0 = o[t * 64 + 4 * q];
+            let (d0, r0) = (v0 >> 16, v0 & 0xffff);
+            if v0 < 0 || d0 % 4 != 0 || d0 >= HD as i32 || r0 >= 32 { return false; }
+            for e in 1..4 { if o[t * 64 + 4 * q + e] != ((d0 + e as i32) << 16 | r0) { return false; } }
+        }
+        true
+    });
+    if quad_ok { return AccumLayout::Quad; }
+    let pair_ok = (0..256).all(|t| {
+        if o[t * 64 + 63] != 16 { return false; }
+        for h in 0..2 {
+            let row_ref = o[t * 64 + h * 8] & 0xffff;
+            if row_ref >= 32 { return false; }
+            for p in 0..4 {
+                let idx = h * 8 + 2 * p;
+                let v0 = o[t * 64 + idx];
+                let (d0, r0) = (v0 >> 16, v0 & 0xffff);
+                if v0 < 0 || d0 % 2 != 0 || d0 >= HD as i32 || r0 != row_ref { return false; }
+                if o[t * 64 + idx + 1] != ((d0 + 1) << 16 | row_ref) { return false; }
+            }
+        }
+        true
+    });
+    if pair_ok { AccumLayout::Pair } else { AccumLayout::Unsupported }
+}
+
 /// MoE tile classes of the fp16 prefill path: (kernel, max tokens per tile, threads per threadgroup)
 pub const NTC: usize = 2;
 const MOE_CLS: [(&str, usize, usize); NTC] = [("k_moe_sg8", 128, 256), ("k_moe_sg4", 64, 128)];
+const MOE_CLS_P: [(&str, usize, usize); NTC] = [("k_moe_sg8_p", 128, 256), ("k_moe_sg4_p", 64, 128)];
 pub const MAX_SPLIT: usize = 256;
 
 /// kernel classes, for skip-mask profiling
@@ -83,23 +163,23 @@ pub const KERNELS: &[&str] = &[
     "k_embed", "k_mix", "k_mv", "k_ctrl_down", "k_ctrl_apply", "k_attn", "k_attn_combine",
     "k_moe_gu", "k_moe_down", "k_argmax1", "k_argmax2",
     "k_topk", "k_norm",
-    "k_gemm", "k_moe_gemm", "k_gemm_t", "k_moe_gemm_t", "k_topk_b", "k_moe_route", "k_moe_comb_b", "k_postconv_b", "k_state_upd", "k_kvprep_b", "k_attn_b", "k_attn_bt", "k_ctrl_apply_b", "k_tohalf", "k_gemm_sg8", "k_gemm_sg4", "k_moe_sg8", "k_moe_sg4", "k_ctrl_gf", "k_ctrl_gf4", "k_moe_route3", "k_moe_comb_h", "k_attn_h", "k_kvcopy", "k_mix_b_1_1", "k_mix_b_2_1", "k_mix_b_3_1", "k_mix_b_4_1", "k_mix_b_5_1", "k_mix_b_6_1", "k_mix_b_1_3", "k_mix_b_2_3", "k_mix_b_3_3", "k_mix_b_4_3", "k_mix_b_5_3", "k_mix_b_6_3", "k_mix_b_1_4", "k_mix_b_2_4", "k_mix_b_3_4", "k_mix_b_4_4", "k_mix_b_5_4", "k_mix_b_6_4", "k_mix_b_id",
+    "k_gemm", "k_moe_gemm", "k_gemm_t", "k_moe_gemm_t", "k_topk_b", "k_moe_route", "k_moe_comb_b", "k_postconv_b", "k_state_upd", "k_kvprep_b", "k_attn_b", "k_attn_bt", "k_ctrl_apply_b", "k_tohalf", "k_gemm_sg8", "k_gemm_sg4", "k_gemm_sg8_p", "k_gemm_sg4_p", "k_moe_sg8", "k_moe_sg4", "k_moe_sg8_p", "k_moe_sg4_p", "k_ctrl_gf", "k_ctrl_gf4", "k_ctrl_gf_p", "k_ctrl_gf4_p", "k_moe_route3", "k_moe_comb_h", "k_attn_h", "k_attn_h_p", "k_kvcopy", "k_mix_b_1_1", "k_mix_b_2_1", "k_mix_b_3_1", "k_mix_b_4_1", "k_mix_b_5_1", "k_mix_b_6_1", "k_mix_b_1_3", "k_mix_b_2_3", "k_mix_b_3_3", "k_mix_b_4_3", "k_mix_b_5_3", "k_mix_b_6_3", "k_mix_b_1_4", "k_mix_b_2_4", "k_mix_b_3_4", "k_mix_b_4_4", "k_mix_b_5_4", "k_mix_b_6_4", "k_mix_b_id",
     "k_touch",
     "k_moe_route4", "k_moe_dir_gu1", "k_moe_dir_gu2", "k_moe_dir_dn1", "k_moe_dir_dn2",
-    "k_wo_post_sg8", "k_wo_post_sg4", "k_moe_comb_post_b", "k_p0_bridge_sg8", "k_p0_bridge_sg4",
+    "k_wo_post_sg8", "k_wo_post_sg4", "k_wo_post_sg8_p", "k_wo_post_sg4_p", "k_moe_comb_post_b", "k_p0_bridge_sg8", "k_p0_bridge_sg4",
     "k_steer_batch_f32", "k_spec_cs_stash", "k_spec_cs_commit",
     "k_spec_kvprep_b", "k_spec_attn_gqa_h", "k_spec_postconv_b",
-    "k_attn_paged_b", "k_attn_combine_b", "k_kvprep_dec_b", "k_attn_prefix_h", "k_attn_suffix_paged_b",
-    "k_lmhead_argmax_sg8", "k_lmhead_argmax_sg4", "k_argmax_batch",
+    "k_attn_paged_b", "k_attn_combine_b", "k_kvprep_dec_b", "k_attn_prefix_h", "k_attn_prefix_h_p", "k_attn_suffix_paged_b",
+    "k_lmhead_argmax_sg8", "k_lmhead_argmax_sg4", "k_lmhead_argmax_sg8_p", "k_lmhead_argmax_sg4_p", "k_argmax_batch",
     "k_lmhead_slice_sg8", "k_lmhead_slice_sg4", "k_topk_merge", "k_sample_topk",
     "k_copy_prefix_kv", "k_copy_kv_to_paged", "k_broadcast_cs", "k_zero_cs_slots",
-    "k_packed_postconv_b", "k_packed_state_upd", "k_packed_kvprep_b", "k_packed_attn_h", "k_out_mix_gather",
+    "k_packed_postconv_b", "k_packed_state_upd", "k_packed_kvprep_b", "k_packed_attn_h", "k_packed_attn_h_p", "k_out_mix_gather",
     "k_plora_merge_pb", "k_plora_lin_a", "k_plora_lin_b", "k_postconv_dec",
     "k_plora_moe_a_dec", "k_moe_gu_lora", "k_moe_down_lora",
     "k_plora_moe_a13_pf", "k_moe_sg8_lora", "k_moe_sg4_lora", "k_plora_moe_a2_pf", "k_plora_moe_b2_pf",
     "k_moe_route6", "k_moe_dir_gu_dyn4", "k_moe_dir_gu_dyn8", "k_moe_dir_dn_dyn4", "k_moe_dir_dn_dyn8",
-    "k_moe_sg2", "k_moe_sg1",
-    "k_wo_post_sg8_hcs", "k_wo_post_sg4_hcs", "k_moe_comb_post_hcs", "k_zero_cs_hcs", "k_broadcast_cs_hcs",
+    "k_moe_sg2", "k_moe_sg1", "k_moe_sg2_p", "k_moe_sg1_p",
+    "k_wo_post_sg8_hcs", "k_wo_post_sg4_hcs", "k_wo_post_sg8_hcs_p", "k_wo_post_sg4_hcs_p", "k_moe_comb_post_hcs", "k_zero_cs_hcs", "k_broadcast_cs_hcs",
     "k_wo_mv_hcs", "k_moe_down_hcs",
     "k_attn_paged_b_hcs", "k_postconv_hcs_chunk", "k_state_upd_hcs",
     "k_kvprep_wht_write", "k_fp16_to_wht_compress", "k_page_summarize_kv",
@@ -404,7 +484,85 @@ impl BArena {
     fn vec(&self, i: usize) -> u32 { self.vec0 + (i * self.cap * E) as u32 }
 }
 #[repr(C)] #[derive(Clone, Copy, Default)]
-pub(crate) struct ArgmaxArgs { pub logits_off: u32, pub n: u32, pub part_off: u32, pub nparts: u32, pub out_index: u32, pub pad: [u32; 3] }
+pub struct ArgmaxArgs { pub logits_off: u32, pub n: u32, pub part_off: u32, pub nparts: u32, pub out_index: u32, pub pad: [u32; 3] }
+
+/// Per-step uncertainty telemetry produced by GPU-fused `k_argmax1`/`k_argmax2`.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct StepTelemetry {
+    /// `top1_logit - top2_logit` (clamped to `[0, 65504]` in f16).
+    pub margin: f32,
+    /// Shannon entropy `H(p) = -sum_i p_i ln(p_i)` in nats (f16).
+    pub entropy: f32,
+}
+
+#[inline]
+fn f16_to_f32_exact(h: u16) -> f32 {
+    let sign = ((h >> 15) as u32) << 31;
+    let exp = ((h >> 10) & 0x1F) as u32;
+    let mant = (h & 0x3FF) as u32;
+    if exp == 0 {
+        if mant == 0 {
+            f32::from_bits(sign)
+        } else {
+            let val = (mant as f32) * 2.0f32.powi(-24);
+            if sign != 0 { -val } else { val }
+        }
+    } else if exp == 31 {
+        if mant == 0 {
+            f32::from_bits(sign | 0x7F80_0000)
+        } else {
+            f32::from_bits(sign | 0x7FC0_0000 | (mant << 13))
+        }
+    } else {
+        f32::from_bits(sign | ((exp + 112) << 23) | (mant << 13))
+    }
+}
+
+/// Unpack GPU-written `half2(margin, entropy)` from a `u32` slot in `Engine::telemetry`.
+#[inline]
+pub fn unpack_telemetry(packed: u32) -> StepTelemetry {
+    StepTelemetry {
+        margin: f16_to_f32_exact((packed & 0xFFFF) as u16),
+        entropy: f16_to_f32_exact(((packed >> 16) & 0xFFFF) as u16),
+    }
+}
+
+/// Exact f32 CPU reference for `(argmax_token, StepTelemetry)` over `logits`.
+pub fn reference_argmax_telemetry(logits: &[f32]) -> (u32, StepTelemetry) {
+    let mut max1 = f32::NEG_INFINITY;
+    let mut max2 = f32::NEG_INFINITY;
+    let mut idx1 = 0usize;
+    let mut any_finite = false;
+    for (i, &v) in logits.iter().enumerate() {
+        if !v.is_finite() && v != f32::INFINITY { continue; }
+        if !any_finite || v > max1 {
+            if any_finite { max2 = max1; }
+            max1 = v;
+            idx1 = i;
+            any_finite = true;
+        } else if v > max2 {
+            max2 = v;
+        }
+    }
+    if !any_finite {
+        return (0, StepTelemetry::default());
+    }
+    let mut z = 0.0f64;
+    let mut w = 0.0f64;
+    for &v in logits {
+        if v.is_finite() {
+            let d = (v as f64) - (max1 as f64);
+            if d > -88.0 {
+                let e = d.exp();
+                z += e;
+                w += d * e;
+            }
+        }
+    }
+    let margin = if max2.is_finite() { (max1 - max2).clamp(0.0, 65504.0) } else { 0.0 };
+    let entropy = if z > 0.0 { (z.ln() - w / z).clamp(0.0, 65504.0) as f32 } else { 0.0 };
+    (idx1 as u32, StepTelemetry { margin, entropy })
+}
 
 // ----------------------------------------------------------------------------- weights
 #[derive(Clone, Copy, Default, Debug)]
@@ -435,24 +593,42 @@ pub struct LoopW { pub msg_query: u32, pub down: [u32; 4], pub gain: [u32; 4], p
 
 struct Pb { data: Vec<u8> }
 impl Pb {
-    fn align(&mut self) { while self.data.len() % 256 != 0 { self.data.push(0); } }
-    fn f32(&mut self, g: &Gguf, name: &str) -> u32 {
+    fn align(&mut self) { while !self.data.len().is_multiple_of(256) { self.data.push(0); } }
+    fn try_f32(&mut self, g: &Gguf, name: &str) -> std::io::Result<u32> {
         self.align();
         let off = self.data.len() as u32;
         let t = g.tensor(name);
-        assert_eq!(t.ty, T_F32, "{name}");
-        self.data.extend_from_slice(g.bytes(t));
-        off
+        if t.ty != T_F32 {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                format!("tensor '{name}' expected F32, got {}", type_name(t.ty)),
+            ));
+        }
+        let raw = g.bytes(t);
+        bounds::validate_f32_bytes_finite(name, raw)?;
+        self.data.extend_from_slice(raw);
+        Ok(off)
     }
     /// Transpose [dim][4] f32 conv weights into [4][dim] SoA for coalesced float4 loads.
-    fn f32_conv_t(&mut self, g: &Gguf, name: &str) -> u32 {
+    fn try_f32_conv_t(&mut self, g: &Gguf, name: &str) -> std::io::Result<u32> {
         self.align();
         let off = self.data.len() as u32;
         let t = g.tensor(name);
-        assert_eq!(t.ty, T_F32, "{name}");
+        if t.ty != T_F32 {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                format!("tensor '{name}' expected F32, got {}", type_name(t.ty)),
+            ));
+        }
         let raw = g.bytes(t);
+        bounds::validate_f32_bytes_finite(name, raw)?;
         let n_f32 = raw.len() / 4;
-        assert!(n_f32 % 4 == 0);
+        if !n_f32.is_multiple_of(4) {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                format!("conv tensor '{name}' f32 count {n_f32} is not a multiple of 4"),
+            ));
+        }
         let dim = n_f32 / 4;
         let mut out = vec![0u8; raw.len()];
         for c in 0..dim {
@@ -463,20 +639,27 @@ impl Pb {
             }
         }
         self.data.extend_from_slice(&out);
-        off
+        Ok(off)
     }
     /// F32 -> BF16 (round to nearest even). Lossless for this model's bf16-origin matrices.
-    fn bf16(&mut self, g: &Gguf, name: &str) -> u32 {
+    fn try_bf16(&mut self, g: &Gguf, name: &str) -> std::io::Result<u32> {
         self.align();
         let off = self.data.len() as u32;
         let t = g.tensor(name);
-        assert_eq!(t.ty, T_F32, "{name}");
-        for c in g.bytes(t).chunks_exact(4) {
-            let u = u32::from_le_bytes(c.try_into().unwrap());
+        if t.ty != T_F32 {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                format!("tensor '{name}' expected F32, got {}", type_name(t.ty)),
+            ));
+        }
+        let raw = g.bytes(t);
+        bounds::validate_f32_bytes_finite(name, raw)?;
+        for &c in raw.as_chunks::<4>().0 {
+            let u = u32::from_le_bytes(c);
             let r = u.wrapping_add(0x7FFF + ((u >> 16) & 1)) >> 16;
             self.data.extend_from_slice(&(r as u16).to_le_bytes());
         }
-        off
+        Ok(off)
     }
 }
 
@@ -508,7 +691,7 @@ impl Arena {
         let rlog = take(NEXP); let sel = take(2 * TOPK); let sel_log = take(64 * 16); let act = take(TOPK * FF);
         let part = take(NH * max_split * (HD + 2));
         let logits = take(vocab_pad);
-        let amax = take(2 * 256);
+        let amax = take(5 * 256);
         let plora_tmp = take(512);
         let plora_wo = take(E);
         Arena { q, gate, k, v, rel, sink, kdyn, vdyn, attn_g, inp, msg, cin, ctrlg, ssp, cat, fin, finc, fout, rlog, sel, sel_log, act, part, logits, amax, plora_tmp, plora_wo, total: o }
@@ -591,10 +774,594 @@ pub struct ThinkSteerCfg {
     pub text_id: u32,
 }
 
+/// Zero-copy read-only guard over the engine's output logits inside `act`.
+///
+/// Holds the `RefCell<Buf>` borrow for the entire lifetime of the slice so
+/// `ensure_batch`, `release_batch`, and `prepare` cannot reallocate and drop
+/// the backing `MTLBuffer` while logits are still borrowed.
+pub struct Logits<'a> {
+    buf: std::cell::Ref<'a, Buf>,
+    off: usize,
+    len: usize,
+}
+
+impl<'a> Logits<'a> {
+    /// Construct a bounds-checked `Logits` guard over `buf` starting at `off` `f32` elements
+    /// with length `len`.
+    pub fn new(buf: std::cell::Ref<'a, Buf>, off: usize, len: usize) -> Self {
+        let cap_f32 = buf.length() / std::mem::size_of::<f32>();
+        let end = off
+            .checked_add(len)
+            .expect("logits offset + length overflow");
+        assert!(
+            end <= cap_f32,
+            "logits slice [{off}..{end}) exceeds activation buffer capacity {cap_f32} f32s"
+        );
+        Self { buf, off, len }
+    }
+}
+
+impl std::ops::Deref for Logits<'_> {
+    type Target = [f32];
+
+    #[inline]
+    fn deref(&self) -> &[f32] {
+        let base = self.buf.contents().as_ptr() as *const f32;
+        // SAFETY: `self.buf` keeps the shared `RefCell<Buf>` borrow alive for `&self`,
+        // Metal `StorageModeShared` buffers are page-aligned (>= align_of::<f32>()), and
+        // `Logits::new` verified `self.off + self.len <= self.buf.length() / 4`.
+        unsafe { std::slice::from_raw_parts(base.add(self.off), self.len) }
+    }
+}
+
+impl AsRef<[f32]> for Logits<'_> {
+    #[inline]
+    fn as_ref(&self) -> &[f32] {
+        self
+    }
+}
+
+/// Borrowed mutable view of the engine's last-step logits inside the activation buffer.
+///
+/// Holds the `RefCell<Buf>` mutable borrow for the entire lifetime of the slice so
+/// callers (such as grammar/JSON-schema logit masks) can modify logits in place with
+/// zero copy while preventing buffer reallocation (`ensure_batch`, `release_batch`,
+/// `prepare`) or aliasing borrows until the guard is dropped.
+pub struct LogitsMut<'a> {
+    buf: std::cell::RefMut<'a, Buf>,
+    off: usize,
+    len: usize,
+}
+
+impl<'a> LogitsMut<'a> {
+    /// Construct a bounds-checked `LogitsMut` guard over `buf` starting at `off` `f32` elements
+    /// with length `len`.
+    pub fn new(buf: std::cell::RefMut<'a, Buf>, off: usize, len: usize) -> Self {
+        let cap_f32 = buf.length() / std::mem::size_of::<f32>();
+        let end = off
+            .checked_add(len)
+            .expect("logits offset + length overflow");
+        assert!(
+            end <= cap_f32,
+            "logits slice [{off}..{end}) exceeds activation buffer capacity {cap_f32} f32s"
+        );
+        Self { buf, off, len }
+    }
+}
+
+impl std::ops::Deref for LogitsMut<'_> {
+    type Target = [f32];
+
+    #[inline]
+    fn deref(&self) -> &[f32] {
+        let base = self.buf.contents().as_ptr() as *const f32;
+        // SAFETY: `self.buf` holds the exclusive `RefCell<Buf>` borrow for `&self`,
+        // Metal `StorageModeShared` buffers are page-aligned (>= align_of::<f32>()), and
+        // `LogitsMut::new` verified `self.off + self.len <= self.buf.length() / 4`.
+        unsafe { std::slice::from_raw_parts(base.add(self.off), self.len) }
+    }
+}
+
+impl std::ops::DerefMut for LogitsMut<'_> {
+    #[inline]
+    fn deref_mut(&mut self) -> &mut [f32] {
+        let base = self.buf.contents().as_ptr() as *mut f32;
+        // SAFETY: `self.buf` holds the exclusive `RefCell<Buf>` borrow for `&mut self`,
+        // Metal `StorageModeShared` buffers are page-aligned (>= align_of::<f32>()), and
+        // `LogitsMut::new` verified `self.off + self.len <= self.buf.length() / 4`.
+        unsafe { std::slice::from_raw_parts_mut(base.add(self.off), self.len) }
+    }
+}
+
+impl AsRef<[f32]> for LogitsMut<'_> {
+    #[inline]
+    fn as_ref(&self) -> &[f32] {
+        self
+    }
+}
+
+impl AsMut<[f32]> for LogitsMut<'_> {
+    #[inline]
+    fn as_mut(&mut self) -> &mut [f32] {
+        self
+    }
+}
+
+/// Pure, unit-testable pack/unpack and validation helpers for full hybrid
+/// `(n_past, cs, kv_swa, kv_full)` engine checkpoints.
+pub mod checkpoint {
+    /// Pack the first `active_len` positions from each of `n_blocks` strided KV blocks
+    /// (stride `cap * row_bytes`) into a tightly packed `Vec<u8>`.
+    pub fn kv_pack_stride(
+        active_len: usize,
+        cap: usize,
+        n_blocks: usize,
+        row_bytes: usize,
+        src: &[u8],
+    ) -> Result<Vec<u8>, String> {
+        if active_len > cap {
+            return Err(format!(
+                "checkpoint active_len {active_len} exceeds KV buffer capacity {cap}"
+            ));
+        }
+        let src_stride = cap
+            .checked_mul(row_bytes)
+            .ok_or_else(|| "checkpoint source stride overflow".to_string())?;
+        let src_need = n_blocks
+            .checked_mul(src_stride)
+            .ok_or_else(|| "checkpoint source size overflow".to_string())?;
+        if src.len() < src_need {
+            return Err(format!(
+                "checkpoint source buffer too short: {} < {src_need}",
+                src.len()
+            ));
+        }
+        let dst_stride = active_len
+            .checked_mul(row_bytes)
+            .ok_or_else(|| "checkpoint packed stride overflow".to_string())?;
+        let dst_len = n_blocks
+            .checked_mul(dst_stride)
+            .ok_or_else(|| "checkpoint packed size overflow".to_string())?;
+        if dst_len == 0 {
+            return Ok(Vec::new());
+        }
+        let mut out = vec![0u8; dst_len];
+        for blk in 0..n_blocks {
+            let s0 = blk * src_stride;
+            let d0 = blk * dst_stride;
+            out[d0..d0 + dst_stride].copy_from_slice(&src[s0..s0 + dst_stride]);
+        }
+        Ok(out)
+    }
+
+    /// Unpack `n_blocks` tightly packed KV blocks (`active_len * row_bytes` each) back into
+    /// a strided destination KV buffer (`cap * row_bytes` per block).
+    pub fn kv_unpack_stride(
+        active_len: usize,
+        cap: usize,
+        n_blocks: usize,
+        row_bytes: usize,
+        packed: &[u8],
+        dst: &mut [u8],
+    ) -> Result<(), String> {
+        if active_len > cap {
+            return Err(format!(
+                "checkpoint restore active_len {active_len} exceeds KV capacity {cap}"
+            ));
+        }
+        let src_stride = active_len
+            .checked_mul(row_bytes)
+            .ok_or_else(|| "checkpoint packed stride overflow".to_string())?;
+        let src_need = n_blocks
+            .checked_mul(src_stride)
+            .ok_or_else(|| "checkpoint packed size overflow".to_string())?;
+        if packed.len() != src_need {
+            return Err(format!(
+                "checkpoint packed KV length mismatch: {} != {src_need}",
+                packed.len()
+            ));
+        }
+        let dst_stride = cap
+            .checked_mul(row_bytes)
+            .ok_or_else(|| "checkpoint destination stride overflow".to_string())?;
+        let dst_need = n_blocks
+            .checked_mul(dst_stride)
+            .ok_or_else(|| "checkpoint destination size overflow".to_string())?;
+        if dst.len() < dst_need {
+            return Err(format!(
+                "checkpoint destination buffer too short: {} < {dst_need}",
+                dst.len()
+            ));
+        }
+        if src_need == 0 {
+            return Ok(());
+        }
+        for blk in 0..n_blocks {
+            let s0 = blk * src_stride;
+            let d0 = blk * dst_stride;
+            dst[d0..d0 + src_stride].copy_from_slice(&packed[s0..s0 + src_stride]);
+        }
+        Ok(())
+    }
+
+    /// Validate metadata compatibility before restoring an [`super::EngineCheckpoint`].
+    pub fn validate_restore_meta(
+        n_past: usize,
+        max_ctx: usize,
+        ckpt_kv8: bool,
+        eng_kv8: bool,
+        ckpt_cs_len: usize,
+        eng_cs_len: usize,
+        ckpt_tokens_len: usize,
+    ) -> Result<(), String> {
+        if ckpt_kv8 != eng_kv8 {
+            return Err(format!(
+                "checkpoint kv8 mode mismatch: checkpoint={ckpt_kv8}, engine={eng_kv8}"
+            ));
+        }
+        if n_past >= max_ctx {
+            return Err(format!(
+                "checkpoint n_past {n_past} exceeds engine max_ctx {max_ctx}"
+            ));
+        }
+        if ckpt_cs_len != eng_cs_len {
+            return Err(format!(
+                "checkpoint conv-state length mismatch: {ckpt_cs_len} != {eng_cs_len}"
+            ));
+        }
+        if ckpt_tokens_len != n_past {
+            return Err(format!(
+                "checkpoint token count mismatch: {ckpt_tokens_len} != n_past ({n_past})"
+            ));
+        }
+        Ok(())
+    }
+}
+
+/// Complete, capacity-independent snapshot of the hybrid GPU inference state
+/// (`n_past`, causal conv state `cs`, sliding-window `kv_swa`, full-attention `kv_full`,
+/// and resident token IDs `[0..n_past)`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct EngineCheckpoint {
+    pub n_past: usize,
+    pub kv8: bool,
+    cs: Vec<u8>,
+    kv_swa: Vec<u8>,
+    kv_full: Vec<u8>,
+    tokens: Vec<u32>,
+}
+
+impl EngineCheckpoint {
+    /// Total heap bytes held by this checkpoint.
+    pub fn byte_size(&self) -> usize {
+        self.cs.len()
+            + self.kv_swa.len()
+            + self.kv_full.len()
+            + self.tokens.len() * std::mem::size_of::<u32>()
+    }
+
+    /// Resident token IDs `[0..n_past)` captured by this checkpoint.
+    pub fn tokens(&self) -> &[u32] {
+        &self.tokens
+    }
+
+    /// Serialize this checkpoint into a self-contained binary blob (`INKCKPT1`).
+    pub fn to_bytes(&self) -> Vec<u8> {
+        const MAGIC: &[u8; 8] = b"INKCKPT1";
+        const VERSION: u32 = 1;
+        let total = 8
+            + 4
+            + 8
+            + 1
+            + (8 + self.cs.len())
+            + (8 + self.kv_swa.len())
+            + (8 + self.kv_full.len())
+            + (8 + self.tokens.len() * 4);
+        let mut out = Vec::with_capacity(total);
+        out.extend_from_slice(MAGIC);
+        out.extend_from_slice(&VERSION.to_le_bytes());
+        out.extend_from_slice(&(self.n_past as u64).to_le_bytes());
+        out.push(u8::from(self.kv8));
+        for blob in [&self.cs, &self.kv_swa, &self.kv_full] {
+            out.extend_from_slice(&(blob.len() as u64).to_le_bytes());
+            out.extend_from_slice(blob);
+        }
+        out.extend_from_slice(&(self.tokens.len() as u64).to_le_bytes());
+        for &tok in &self.tokens {
+            out.extend_from_slice(&tok.to_le_bytes());
+        }
+        out
+    }
+
+    /// Deserialize a checkpoint previously produced by [`EngineCheckpoint::to_bytes`].
+    pub fn from_bytes(bytes: &[u8]) -> Result<Self, String> {
+        const MAGIC: &[u8; 8] = b"INKCKPT1";
+        const VERSION: u32 = 1;
+        let mut pos = 0usize;
+
+        let take = |pos: &mut usize, n: usize| -> Result<&[u8], String> {
+            let end = pos
+                .checked_add(n)
+                .ok_or_else(|| "checkpoint length overflow".to_string())?;
+            if end > bytes.len() {
+                return Err(format!(
+                    "truncated checkpoint: need {end} bytes, have {}",
+                    bytes.len()
+                ));
+            }
+            let slice = &bytes[*pos..end];
+            *pos = end;
+            Ok(slice)
+        };
+
+        let read_u32 = |pos: &mut usize| -> Result<u32, String> {
+            let b = take(pos, 4)?;
+            Ok(u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+        };
+        let read_u64 = |pos: &mut usize| -> Result<u64, String> {
+            let b = take(pos, 8)?;
+            Ok(u64::from_le_bytes([b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]]))
+        };
+        let read_usize = |pos: &mut usize| -> Result<usize, String> {
+            let v = read_u64(pos)?;
+            usize::try_from(v).map_err(|_| format!("checkpoint size {v} overflows usize"))
+        };
+
+        let magic = take(&mut pos, 8)?;
+        if magic != MAGIC {
+            return Err("invalid checkpoint magic header".to_string());
+        }
+        let version = read_u32(&mut pos)?;
+        if version != VERSION {
+            return Err(format!("unsupported checkpoint version: {version}"));
+        }
+        let n_past = read_usize(&mut pos)?;
+        let kv8_byte = take(&mut pos, 1)?[0];
+        let kv8 = match kv8_byte {
+            0 => false,
+            1 => true,
+            other => return Err(format!("invalid checkpoint kv8 byte: {other}")),
+        };
+
+        let mut read_blob = || -> Result<Vec<u8>, String> {
+            let len = read_usize(&mut pos)?;
+            Ok(take(&mut pos, len)?.to_vec())
+        };
+        let cs = read_blob()?;
+        let kv_swa = read_blob()?;
+        let kv_full = read_blob()?;
+
+        let tok_count = read_usize(&mut pos)?;
+        if tok_count != n_past {
+            return Err(format!(
+                "checkpoint token count mismatch: {tok_count} != n_past ({n_past})"
+            ));
+        }
+        let tok_bytes = tok_count
+            .checked_mul(4)
+            .ok_or_else(|| "checkpoint token byte length overflow".to_string())?;
+        let raw_toks = take(&mut pos, tok_bytes)?;
+        let mut tokens = Vec::with_capacity(tok_count);
+        let (chunks, _) = raw_toks.as_chunks::<4>();
+        for &chunk in chunks {
+            tokens.push(u32::from_le_bytes(chunk));
+        }
+        if pos != bytes.len() {
+            return Err(format!(
+                "checkpoint has {} trailing unexpected bytes",
+                bytes.len() - pos
+            ));
+        }
+        Ok(Self {
+            n_past,
+            kv8,
+            cs,
+            kv_swa,
+            kv_full,
+            tokens,
+        })
+    }
+}
+
+/// Enable macOS `F_NOCACHE` (uncached I/O) on an open file descriptor and check the return value.
+pub fn set_fd_nocache(fd: std::os::fd::RawFd) -> std::io::Result<()> {
+    // SAFETY: `libc::fcntl` with `F_NOCACHE` takes a single `c_int` argument (`1`).
+    // Invalid descriptors return `-1` with `EBADF`, which is checked immediately below.
+    let rc = unsafe { libc::fcntl(fd, libc::F_NOCACHE, 1) };
+    if rc == -1 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+/// Create a private (`0o600`), symlink-resistant, immediately-unlinked temporary file
+/// in `dir` for the `--kv-disk` KV-cache tier, with `F_NOCACHE` enabled.
+pub fn create_kv_disk_file_in(dir: &std::path::Path) -> std::io::Result<std::fs::File> {
+    use std::os::fd::AsRawFd;
+    use std::os::unix::fs::OpenOptionsExt;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+    let pid = std::process::id();
+
+    for _ in 0..64 {
+        let seq = COUNTER.fetch_add(1, Ordering::Relaxed);
+        let mut rand_bytes = [0u8; 16];
+        // SAFETY: `rand_bytes` is a valid, writable 16-byte stack buffer; `arc4random_buf`
+        // fills it with CSPRNG bytes and never fails on macOS/BSD.
+        unsafe {
+            libc::arc4random_buf(rand_bytes.as_mut_ptr() as *mut libc::c_void, rand_bytes.len());
+        }
+        let hi = u64::from_ne_bytes(rand_bytes[..8].try_into().unwrap());
+        let lo = u64::from_ne_bytes(rand_bytes[8..].try_into().unwrap());
+        let name = format!("inkling-kv-{pid}-{seq}-{hi:016x}{lo:016x}.bin");
+        let path = dir.join(name);
+
+        match std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .custom_flags(libc::O_NOFOLLOW)
+            .open(&path)
+        {
+            Ok(file) => {
+                // Unlink immediately while the FD stays open so no file remains on disk
+                // even if the process aborts or crashes.
+                std::fs::remove_file(&path)?;
+                // Uncached I/O: the point of the file is that its contents stay out of RAM.
+                set_fd_nocache(file.as_raw_fd())?;
+                return Ok(file);
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e),
+        }
+    }
+
+    Err(std::io::Error::new(
+        std::io::ErrorKind::AlreadyExists,
+        "failed to create unique kv-disk temporary file after 64 attempts",
+    ))
+}
+
+/// Pure KV-tier math helpers exposed for CPU unit/property testing without a GPU.
+pub mod tier_math {
+    pub fn clamp_tier_min(n: usize) -> usize {
+        n.max(1)
+    }
+}
+
+/// Pure buffer-bounds validators shared by `Engine` methods and CPU unit tests.
+pub mod bounds {
+    pub fn validate_set_tokens(
+        start: usize,
+        toks: &[u32],
+        max_ctx: usize,
+        vocab_rows: u32,
+    ) -> Result<(), String> {
+        let cap = max_ctx
+            .checked_add(8)
+            .ok_or_else(|| format!("set_tokens capacity overflow (max_ctx={max_ctx})"))?;
+        let end = start.checked_add(toks.len()).ok_or_else(|| {
+            format!(
+                "set_tokens range overflow (start={start}, len={})",
+                toks.len()
+            )
+        })?;
+        if end > cap {
+            return Err(format!(
+                "set_tokens range [{start}..{end}) exceeds token buffer capacity {cap} (max_ctx={max_ctx})"
+            ));
+        }
+        for (i, &tok) in toks.iter().enumerate() {
+            if tok >= vocab_rows || tok > i32::MAX as u32 {
+                return Err(format!(
+                    "set_tokens token[{i}]={tok} out of range (vocab_rows={vocab_rows})"
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    pub fn validate_token_at(idx: usize, max_ctx: usize) -> Result<(), String> {
+        let cap = max_ctx
+            .checked_add(8)
+            .ok_or_else(|| format!("token_at capacity overflow (max_ctx={max_ctx})"))?;
+        if idx >= cap {
+            return Err(format!(
+                "token_at index {idx} out of bounds (capacity {cap}, max_ctx={max_ctx})"
+            ));
+        }
+        Ok(())
+    }
+
+    pub fn validate_arena_range(
+        off: usize,
+        n: usize,
+        act_floats: usize,
+    ) -> Result<(), String> {
+        let end = off
+            .checked_add(n)
+            .ok_or_else(|| format!("arena offset + length overflow (off={off}, n={n})"))?;
+        if end > act_floats {
+            return Err(format!(
+                "arena slice [{off}..{end}) exceeds buffer capacity {act_floats}"
+            ));
+        }
+        Ok(())
+    }
+
+    pub fn validate_restore_kv_len(src_len: usize, dst_len: usize) -> Result<(), String> {
+        if src_len > dst_len {
+            return Err(format!(
+                "restore KV buffer length {src_len} exceeds destination capacity {dst_len}"
+            ));
+        }
+        if src_len != dst_len {
+            return Err(format!(
+                "restore KV buffer length {src_len} does not match destination capacity {dst_len}"
+            ));
+        }
+        Ok(())
+    }
+
+    pub fn validate_restore_range(
+        cs_src_len: usize,
+        cs_dst_len: usize,
+        kv_src_len: usize,
+        kv_dst_len: usize,
+    ) -> Result<(), String> {
+        if cs_src_len > cs_dst_len {
+            return Err(format!(
+                "restore conv-state length {cs_src_len} exceeds destination capacity {cs_dst_len}"
+            ));
+        }
+        if cs_src_len != cs_dst_len {
+            return Err(format!(
+                "restore conv-state length {cs_src_len} does not match destination capacity {cs_dst_len}"
+            ));
+        }
+        validate_restore_kv_len(kv_src_len, kv_dst_len)
+    }
+
+    /// Validate that `bytes` is a sequence of little-endian `f32` values (length is a
+    /// multiple of 4) and that every element is finite (neither `NaN` nor `±Inf`).
+    pub fn validate_f32_bytes_finite(name: &str, bytes: &[u8]) -> std::io::Result<()> {
+        let (chunks, rem) = bytes.as_chunks::<4>();
+        if !rem.is_empty() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                format!(
+                    "tensor '{name}' byte length {} is not a multiple of 4",
+                    bytes.len()
+                ),
+            ));
+        }
+        for (idx, &chunk) in chunks.iter().enumerate() {
+            let v = f32::from_le_bytes(chunk);
+            if !v.is_finite() {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    format!(
+                        "tensor '{name}' contains non-finite f32 value ({v}) at element {idx}"
+                    ),
+                ));
+            }
+        }
+        Ok(())
+    }
+}
+
 pub struct Engine {
-    pub g: Gguf,
-    pub gpu: Gpu,
-    pub(crate) w: Buf, pub pb: Buf, pub cs: Buf, pub toks: Buf, pub(crate) ctr: Buf,
+    // SAFETY (drop order): Rust drops struct fields in declaration order AFTER `Drop::drop`.
+    // 1. `Engine::drop` first waits on all pending tier/GPU command buffers (`gpu.drain()`).
+    // 2. All Metal buffers (`w`, `pb`, `cs`, `toks`, `telemetry`, `ctr`, `act`, `kv_swa`,
+    //    `kv_full`, `tier`, `qcap`, `prune`, `persona`) drop next — critically releasing `w`
+    //    (a no-copy `MTLBuffer` aliasing `g`'s mmap) before `g` is unmapped.
+    // 3. `gpu` drops after all buffers (and drains any remaining tracked command buffers).
+    // 4. `g: Gguf` MUST remain the LAST field so `Gguf::drop` (`libc::munmap`) executes only
+    //    after all GPU work has finished and `w` + `gpu` have been dropped.
+    pub(crate) w: Buf, pub pb: Buf, pub cs: Buf, pub toks: Buf, pub telemetry: Buf, pub(crate) ctr: Buf,
     /// activations: the small decode arena, followed by the batch (prefill) arena while a prefill needs one
     act: std::cell::RefCell<Buf>,
     /// K/V cache (fp16). Sliding-window layers keep exactly their window (a ring of EXT keys per slot), full-attention
@@ -636,7 +1403,7 @@ pub struct Engine {
     pub(crate) loops: Vec<LoopW>,
     pub(crate) tok_embd: QW, pub(crate) tok_norm: u32, pub(crate) output: QW, pub(crate) output_norm: u32, pub(crate) output_res_query: u32,
     pub ar: Arena,
-    pub kv8: bool, pub(crate) kvb: usize, ba: std::cell::Cell<BArena>, pub chunk: usize, pub tensor: bool, pub hgemm: bool, sep_comb: bool, pub(crate) sep_topk: bool,
+    pub kv8: bool, pub(crate) kvb: usize, ba: std::cell::Cell<BArena>, pub chunk: usize, pub tensor: bool, pub hgemm: bool, pub accum_layout: AccumLayout, sep_comb: bool, pub(crate) sep_topk: bool,
     /// last-layer tail mode of the prefill (dev tools switch it off to profile full layers)
     pub tail: std::cell::Cell<bool>,
     pub skip: std::cell::Cell<u32>,
@@ -658,6 +1425,30 @@ pub struct Engine {
     pub max_ctx: usize,
     pub n_vocab: usize,
     pub(crate) eps: f32, pub(crate) log_alpha: f32, pub(crate) log_floor: f32, pub(crate) situ_beta: f32, pub(crate) situ_lbeta: f32, pub(crate) wscale: f32, pub softcap: f32,
+    pub gpu: Gpu,
+    /// Backing mmapped GGUF file — MUST stay last so `munmap` runs after `w` and `gpu` drop.
+    pub g: Gguf,
+}
+
+impl Drop for Engine {
+    fn drop(&mut self) {
+        if let Some(ref t) = self.tier {
+            if let Ok(mut pending) = t.pending.try_borrow_mut() {
+                for p in pending.iter_mut() {
+                    if let Some(cb) = p.take() {
+                        let st = cb.status();
+                        if st != objc2_metal::MTLCommandBufferStatus::NotEnqueued
+                            && st != objc2_metal::MTLCommandBufferStatus::Completed
+                            && st != objc2_metal::MTLCommandBufferStatus::Error
+                        {
+                            cb.waitUntilCompleted();
+                        }
+                    }
+                }
+            }
+        }
+        self.gpu.drain();
+    }
 }
 
 pub(crate) fn slot_of(pass: usize, ip: usize) -> usize {
@@ -679,34 +1470,69 @@ impl Engine {
     pub fn load(path: &str, max_ctx: usize) -> Engine { Engine::load_with(path, max_ctx, KV8.load(std::sync::atomic::Ordering::Relaxed)) }
     /// `kv8`: keep the K/V cache as 8-bit integers with a per-vector scale (half the memory, not exact) instead of fp16
     pub fn load_with(path: &str, max_ctx: usize, kv8: bool) -> Engine {
+        Self::try_load_with(path, max_ctx, kv8).expect("load engine")
+    }
+
+    /// Fallible version of `load_with` that validates the GGUF architecture, tensor shapes,
+    /// quantization types, and byte bounds via `Gguf::validate_inkling_model()` before
+    /// allocating any Metal resources. Respects `INK_SAFE_MATH=1` for selecting `MTLMathMode`.
+    pub fn try_load_with(path: &str, max_ctx: usize, kv8: bool) -> std::io::Result<Engine> {
+        let math_mode = if std::env::var("INK_SAFE_MATH")
+            .map(|v| v == "1")
+            .unwrap_or(false)
+        {
+            objc2_metal::MTLMathMode::Safe
+        } else {
+            objc2_metal::MTLMathMode::Fast
+        };
+        Self::try_load_with_math_mode(path, max_ctx, kv8, math_mode)
+    }
+
+    /// Fallible engine loader with an explicit Metal `MTLMathMode` (`Fast` or `Safe`).
+    pub fn try_load_with_math_mode(
+        path: &str,
+        max_ctx: usize,
+        kv8: bool,
+        math_mode: objc2_metal::MTLMathMode,
+    ) -> std::io::Result<Engine> {
         let t0 = std::time::Instant::now();
-        let g = Gguf::open(path).expect("open gguf");
-        let arch = match &g.kv["general.architecture"] { Value::S(s) => s.clone(), _ => String::new() };
-        assert_eq!(arch, "inkling2_loop", "unsupported architecture {arch}");
+        let g = Gguf::open(path)?;
+        g.validate_inkling_model()?;
+        if max_ctx == 0 || !max_ctx.is_multiple_of(64) {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                format!("context size ({max_ctx}) must be a non-zero multiple of 64"),
+            ));
+        }
+        let chunk: usize = std::env::var("INK_CHUNK").ok().and_then(|v| v.parse().ok()).unwrap_or(4096).min(max_ctx);
+        if chunk == 0 || !chunk.is_multiple_of(32) || chunk > 4096 {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                format!("invalid INK_CHUNK ({chunk}): must be a non-zero multiple of 32 <= 4096"),
+            ));
+        }
+        if KV_DISK.load(std::sync::atomic::Ordering::Relaxed) && kv8 {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "--kv-disk keeps the exact fp16 cache; it cannot be combined with --kv8",
+            ));
+        }
         let a = |k: &str| format!("inkling2_loop.{k}");
-        assert_eq!(g.u(&a("embedding_length")) as usize, E);
-        assert_eq!(g.u(&a("block_count")) as usize, N_PHYS);
-        assert_eq!(g.u(&a("expert_count")) as usize, NEXP);
-        assert_eq!(g.u(&a("expert_used_count")) as usize, TOPK);
-        assert_eq!(g.u(&a("loop.start")) as usize, LOOP_START);
-        assert_eq!(g.u(&a("loop.end")) as usize, LOOP_END);
-        assert_eq!(g.u(&a("loop.count")) as usize, N_PASS);
-        assert_eq!(g.u(&a("attn_res.block_size")) as usize, BLOCK);
-        assert_eq!(g.u(&a("attention.sliding_window")) as usize, EXT);
-        assert_eq!(g.u(&a("attention.relative_extent")) as usize, EXT);
-        let swa_pat = match &g.kv[&a("attention.sliding_window_pattern")] { Value::AB(v) => v.clone(), _ => panic!("swa pattern") };
+        let swa_pat = match &g.kv[&a("attention.sliding_window_pattern")] { Value::AB(v) => v.clone(), _ => unreachable!("validated by validate_inkling_model") };
 
         let mut pb = Pb { data: Vec::new() };
         let mut layers = Vec::new();
         for i in 0..N_PHYS {
             let n = |s: &str| format!("blk.{i}.{s}");
             let swa = swa_pat[i];
-            let opt_f32 = |pb: &mut Pb, s: &str| -> i32 { if g.opt(&n(s)).is_some() { pb.f32(&g, &n(s)) as i32 } else { -1 } };
-            let attn_norm = opt_f32(&mut pb, "attn_norm.weight");
-            let q_inp_norm = opt_f32(&mut pb, "attn_q_inp_norm.weight");
-            let k_inp_norm = opt_f32(&mut pb, "attn_k_inp_norm.weight");
-            let v_inp_norm = opt_f32(&mut pb, "attn_v_inp_norm.weight");
-            let attn_res_query = opt_f32(&mut pb, "attn_res_query.weight");
+            let opt_f32 = |pb: &mut Pb, s: &str| -> std::io::Result<i32> {
+                if g.opt(&n(s)).is_some() { Ok(pb.try_f32(&g, &n(s))? as i32) } else { Ok(-1) }
+            };
+            let attn_norm = opt_f32(&mut pb, "attn_norm.weight")?;
+            let q_inp_norm = opt_f32(&mut pb, "attn_q_inp_norm.weight")?;
+            let k_inp_norm = opt_f32(&mut pb, "attn_k_inp_norm.weight")?;
+            let v_inp_norm = opt_f32(&mut pb, "attn_v_inp_norm.weight")?;
+            let attn_res_query = opt_f32(&mut pb, "attn_res_query.weight")?;
             let n_attn_q = g.opt(&n("attn_res_query.weight")).map(|t| if t.ne.len() > 1 { t.ne[1] as u32 } else { 1 }).unwrap_or(0);
             let layer = Layer {
                 swa,
@@ -716,21 +1542,21 @@ impl Engine {
                 kconvp: g.opt(&n("attn_k_conv_proj.weight")).map(|_| qw(&g, &n("attn_k_conv_proj.weight"))),
                 vconvp: g.opt(&n("attn_v_conv_proj.weight")).map(|_| qw(&g, &n("attn_v_conv_proj.weight"))),
                 attn_norm, q_inp_norm, k_inp_norm, v_inp_norm, attn_res_query, n_attn_q,
-                ffn_res_query: pb.f32(&g, &n("ffn_res_query.weight")),
-                ffn_norm: pb.f32(&g, &n("ffn_norm.weight")),
-                q_clip: pb.f32(&g, &n("attn_q_clip.weight")),
-                rel_clip: pb.f32(&g, &n("attn_rel_clip.weight")),
-                rel_bias: pb.f32(&g, &n("attn_rel_bias.weight")),
-                k_conv: pb.f32(&g, &n("attn_k_conv.weight")),
-                v_conv: pb.f32(&g, &n("attn_v_conv.weight")),
-                attn_post_conv: pb.f32(&g, &n("attn_post_conv.weight")),
-                ffn_post_conv: pb.f32(&g, &n("ffn_post_conv.weight")),
-                k_conv_t: pb.f32_conv_t(&g, &n("attn_k_conv.weight")),
-                v_conv_t: pb.f32_conv_t(&g, &n("attn_v_conv.weight")),
-                attn_post_conv_t: pb.f32_conv_t(&g, &n("attn_post_conv.weight")),
-                ffn_post_conv_t: pb.f32_conv_t(&g, &n("ffn_post_conv.weight")),
-                router: pb.bf16(&g, &n("ffn_gate_inp.weight")),
-                exp_bias: pb.f32(&g, &n("exp_probs_b.bias")),
+                ffn_res_query: pb.try_f32(&g, &n("ffn_res_query.weight"))?,
+                ffn_norm: pb.try_f32(&g, &n("ffn_norm.weight"))?,
+                q_clip: pb.try_f32(&g, &n("attn_q_clip.weight"))?,
+                rel_clip: pb.try_f32(&g, &n("attn_rel_clip.weight"))?,
+                rel_bias: pb.try_f32(&g, &n("attn_rel_bias.weight"))?,
+                k_conv: pb.try_f32(&g, &n("attn_k_conv.weight"))?,
+                v_conv: pb.try_f32(&g, &n("attn_v_conv.weight"))?,
+                attn_post_conv: pb.try_f32(&g, &n("attn_post_conv.weight"))?,
+                ffn_post_conv: pb.try_f32(&g, &n("ffn_post_conv.weight"))?,
+                k_conv_t: pb.try_f32_conv_t(&g, &n("attn_k_conv.weight"))?,
+                v_conv_t: pb.try_f32_conv_t(&g, &n("attn_v_conv.weight"))?,
+                attn_post_conv_t: pb.try_f32_conv_t(&g, &n("attn_post_conv.weight"))?,
+                ffn_post_conv_t: pb.try_f32_conv_t(&g, &n("ffn_post_conv.weight"))?,
+                router: pb.try_bf16(&g, &n("ffn_gate_inp.weight"))?,
+                exp_bias: pb.try_f32(&g, &n("exp_probs_b.bias"))?,
                 gu: qw(&g, &n("ffn_gate_up_exps.weight")),
                 dn: qw(&g, &n("ffn_down_exps.weight")),
             };
@@ -745,17 +1571,17 @@ impl Engine {
         for i in LOOP_START..LOOP_END {
             let n = |s: &str| format!("blk.{i}.{s}");
             let names = ["q", "k", "v", "ffn"];
-            let mut lw = LoopW { msg_query: pb.f32(&g, &n("loop_msg_query.weight")), down: [0; 4], gain: [0; 4], forget: [0; 4] };
+            let mut lw = LoopW { msg_query: pb.try_f32(&g, &n("loop_msg_query.weight"))?, down: [0; 4], gain: [0; 4], forget: [0; 4] };
             for c in 0..4 {
-                lw.down[c] = pb.bf16(&g, &n(&format!("loop_{}_ctrl_down.weight", names[c])));
-                lw.gain[c] = pb.bf16(&g, &n(&format!("loop_{}_ctrl_gain.weight", names[c])));
-                lw.forget[c] = pb.bf16(&g, &n(&format!("loop_{}_ctrl_forget.weight", names[c])));
+                lw.down[c] = pb.try_bf16(&g, &n(&format!("loop_{}_ctrl_down.weight", names[c])))?;
+                lw.gain[c] = pb.try_bf16(&g, &n(&format!("loop_{}_ctrl_gain.weight", names[c])))?;
+                lw.forget[c] = pb.try_bf16(&g, &n(&format!("loop_{}_ctrl_forget.weight", names[c])))?;
             }
             loops.push(lw);
         }
-        let tok_norm = pb.f32(&g, "token_embd_norm.weight");
-        let output_norm = pb.f32(&g, "output_norm.weight");
-        let output_res_query = pb.f32(&g, "output_res_query.weight");
+        let tok_norm = pb.try_f32(&g, "token_embd_norm.weight")?;
+        let output_norm = pb.try_f32(&g, "output_norm.weight")?;
+        let output_res_query = pb.try_f32(&g, "output_res_query.weight")?;
         let tok_embd = qw(&g, "token_embd.weight");
         let output = qw(&g, "output.weight");
         assert_eq!(tok_embd.ty, T_Q4_K);
@@ -765,16 +1591,16 @@ impl Engine {
 
         let src = format!("{}{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}", if kv8 { "#define KV8 1\n" } else { "" }, include_str!("kernels.metal"), include_str!("prefill.metal"), include_str!("batch.metal"), include_str!("batch_opt.metal"), include_str!("verify.metal"), include_str!("kv_share.metal"), include_str!("bench_kernels.metal"), include_str!("multistream.metal"), include_str!("persona.metal"));
         let kvb = if kv8 { 1 } else { 2 };
-        let gpu = Gpu::new(&src, KERNELS);
-        let w = gpu.buffer_nocopy(g.map, g.map_len);
-        pb.data.extend(std::iter::repeat(0u8).take(128 * NREL * 4));   // k_attn_h reads up to 95 rows past a relative-bias table
+        let gpu = Gpu::new_with_math_mode(&src, KERNELS, math_mode);
+        let (map, map_len) = g.raw_map().ok_or_else(|| {
+            std::io::Error::new(std::io::ErrorKind::InvalidData, "gguf is not mmapped")
+        })?;
+        let w = gpu.buffer_nocopy(map, map_len);
+        pb.data.extend(std::iter::repeat_n(0u8, 128 * NREL * 4));   // k_attn_h reads up to 95 rows past a relative-bias table
         let pbuf = gpu.buffer_with(&pb.data);
 
         let max_split = MAX_SPLIT;
         let ar = Arena::new(max_split, n_vocab_pad);
-        let chunk: usize = std::env::var("INK_CHUNK").ok().and_then(|v| v.parse().ok()).unwrap_or(4096).min(max_ctx);
-        assert!(chunk % 32 == 0 && chunk <= 4096);
-        assert!(max_ctx % 64 == 0, "context size must be a multiple of 64");
         // the batch arena is allocated when a prefill needs it and released when generation starts
         let act = gpu.buffer(ar.total as usize * 4);
         // K/V cache layout: per slot [K: NKV x cap x HD][V: NKV x cap x HD] halfs, sliding-window and full slots in separate
@@ -791,18 +1617,14 @@ impl Engine {
         let kv_full = gpu.buffer(n_full * 2 * NKV * cap0 * HD * kvb);
         let cs = gpu.buffer(N_SLOT * NCH * 3 * 4);
         let toks = gpu.buffer((max_ctx + 8) * 4);
+        let telemetry = gpu.buffer((max_ctx + 8) * 4);
         let ctr = gpu.buffer(4096 * 4);
         eprintln!("[inkling] loaded {} ({:.1} GiB mapped, {:.1} MiB params) in {:.2?}",
             path.rsplit('/').next().unwrap_or(path), g.file_len as f64 / (1u64 << 30) as f64, pb.data.len() as f64 / (1 << 20) as f64, t0.elapsed());
         let tier = if KV_DISK.load(std::sync::atomic::Ordering::Relaxed) {
-            assert!(!kv8, "--kv-disk keeps the exact fp16 cache; it cannot be combined with --kv8");
-            let path = std::env::temp_dir().join(format!("inkling-kv-{}.bin", std::process::id()));
-            let file = std::fs::OpenOptions::new().read(true).write(true).create(true).truncate(true).open(&path).expect("create the K/V file");
-            // uncached I/O: the point of the file is that its contents are NOT in memory
-            unsafe { libc::fcntl(std::os::fd::AsRawFd::as_raw_fd(&file), libc::F_NOCACHE, 1); }
-            let _ = std::fs::remove_file(&path);       // it lives as long as the process
+            let file = create_kv_disk_file_in(&std::env::temp_dir())?;
             Some(Tier { file, on: Cell::new(false), lo: Default::default(), cold: Default::default(), filed: Default::default(), next: Cell::new(0),
-                        min_n: std::env::var("INK_TIER_MIN").ok().and_then(|v| v.parse().ok()).unwrap_or(512),
+                        min_n: tier_math::clamp_tier_min(std::env::var("INK_TIER_MIN").ok().and_then(|v| v.parse().ok()).unwrap_or(512)),
                         stg: RefCell::new(gpu.buffer(16384)), half: Cell::new(0), pending: RefCell::new([None, None]),
                         plan: RefCell::new(Vec::new()), execs: RefCell::new(Vec::new()), loaded: Cell::new(usize::MAX),
                         read_bytes: Cell::new(0), read_time: Cell::new(Default::default()), unaligned: Cell::new(false) })
@@ -816,9 +1638,10 @@ impl Engine {
             wscale: g.f(&a("expert_weights_scale")) as f32,
             softcap: g.f(&a("final_logit_softcapping")) as f32,
             g, gpu, w, pb: pbuf, act: std::cell::RefCell::new(act), kv_swa: std::cell::RefCell::new(kv_swa), kv_full: std::cell::RefCell::new(kv_full),
-            swa_cap: std::cell::Cell::new(cap0), full_cap: std::cell::Cell::new(cap0), slot_kind, tier, qcap: RefCell::new(None), prune: RefCell::new(None), persona: RefCell::new(None), verify_buf: RefCell::new(None), dn_q4: RefCell::new(None), verify_moe: std::cell::Cell::new(VerifyMoeOpt::exact()), loopcd: std::cell::Cell::new(crate::loopcd::LoopCdCfg::off()), loopcd_buf: RefCell::new(None), ws_bridge: RefCell::new(None), ws_harvest: RefCell::new(None), think_steer: RefCell::new(None), think_steer_l17: RefCell::new(None), think_steer_l17_all_pass: std::cell::Cell::new(false), think_steer_scales: std::cell::Cell::new([0.0; 8]), think_steer_cfg: std::cell::Cell::new(ThinkSteerCfg::default()), pb_orig: RefCell::new(None), cs, toks, ctr, layers, loops, tok_embd, tok_norm, output, output_norm, output_res_query,
+            swa_cap: std::cell::Cell::new(cap0), full_cap: std::cell::Cell::new(cap0), slot_kind, tier, qcap: RefCell::new(None), prune: RefCell::new(None), persona: RefCell::new(None), verify_buf: RefCell::new(None), dn_q4: RefCell::new(None), verify_moe: std::cell::Cell::new(VerifyMoeOpt::exact()), loopcd: std::cell::Cell::new(crate::loopcd::LoopCdCfg::off()), loopcd_buf: RefCell::new(None), ws_bridge: RefCell::new(None), ws_harvest: RefCell::new(None), think_steer: RefCell::new(None), think_steer_l17: RefCell::new(None), think_steer_l17_all_pass: std::cell::Cell::new(false), think_steer_scales: std::cell::Cell::new([0.0; 8]), think_steer_cfg: std::cell::Cell::new(ThinkSteerCfg::default()), pb_orig: RefCell::new(None), cs, toks, telemetry, ctr, layers, loops, tok_embd, tok_norm, output, output_norm, output_res_query,
             ar, kv8, kvb, ba: Default::default(), chunk, tensor: std::env::var("INK_NO_TENSOR").is_err(),
             hgemm: std::env::var("INK_NO_HGEMM").is_err() && std::env::var("INK_NO_TENSOR").is_err(),
+            accum_layout: AccumLayout::Unsupported,
             sep_comb: std::env::var("INK_FUSE_COMB").is_err(), sep_topk: std::env::var("INK_SEP_TOPK").is_ok(),
             tail: std::cell::Cell::new(std::env::var("INK_NO_TAIL").is_err()),
             skip: Default::default(), n_pass_override: std::cell::Cell::new(N_PASS),
@@ -830,15 +1653,17 @@ impl Engine {
             max_ctx, n_vocab,
         };
         let mut eng = eng;
-        eng.ensure_batch(64);
-        let ok = !eng.hgemm || eng.layout_ok();
-        eng.release_batch();
-        if !ok {
-            eprintln!("[inkling] unexpected tensor accumulator layout on this GPU/OS: using the slower prefill path");
-            eng.hgemm = false;
+        if eng.hgemm {
+            eng.ensure_batch(64);
+            eng.accum_layout = eng.detect_layout();
+            eng.release_batch();
+            if eng.accum_layout == AccumLayout::Unsupported {
+                eprintln!("[inkling] unexpected tensor accumulator layout on this GPU/OS: using the slower prefill path");
+                eng.hgemm = false;
+            }
         }
         if std::env::var("INK_NO_WARM").is_err() { eng.warm(); }
-        eng
+        Ok(eng)
     }
 
     /// GPU-repack all 24 physical layers' `moe_down` (`Q8_0`/`Q5_0`, 6.64 GiB) into compact `Q4_0` (4.27 GiB) in ~150-220 ms.
@@ -2010,10 +2835,133 @@ impl Engine {
         (g(&self.cs), g(&self.kv_swa.borrow()))
     }
     pub fn restore(&self, s: &(Vec<u8>, Vec<u8>)) {
+        let kv = self.kv_swa.borrow();
+        bounds::validate_restore_range(s.0.len(), self.cs.length(), s.1.len(), kv.length())
+            .unwrap_or_else(|e| panic!("{e}"));
+        // SAFETY: `validate_restore_range` verified `s.0.len() == self.cs.length()` and
+        // `s.1.len() == kv.length()`. `s.0` and `s.1` are heap `Vec<u8>`s disjoint from the
+        // Metal shared buffers `self.cs` and `kv`.
         unsafe {
             std::ptr::copy_nonoverlapping(s.0.as_ptr(), self.cs.contents().as_ptr() as *mut u8, s.0.len());
-            std::ptr::copy_nonoverlapping(s.1.as_ptr(), self.kv_swa.borrow().contents().as_ptr() as *mut u8, s.1.len());
+            std::ptr::copy_nonoverlapping(s.1.as_ptr(), kv.contents().as_ptr() as *mut u8, s.1.len());
         }
+    }
+
+    /// Capture a complete, capacity-independent hybrid checkpoint of `(n_past, cs, kv_swa, kv_full, tokens)`.
+    /// Nothing may be in flight on the GPU.
+    pub fn checkpoint(&self, n_past: usize) -> Result<EngineCheckpoint, String> {
+        if n_past >= self.max_ctx {
+            return Err(format!(
+                "checkpoint n_past {n_past} exceeds engine max_ctx {}",
+                self.max_ctx
+            ));
+        }
+        if n_past > 0 {
+            self.tier_leave(n_past);
+        }
+        // SAFETY: `self.cs` is a live `StorageModeShared` buffer of length `self.cs.length()`
+        // and no GPU work is in flight.
+        let cs = unsafe {
+            std::slice::from_raw_parts(self.cs.contents().as_ptr() as *const u8, self.cs.length())
+                .to_vec()
+        };
+        let n_swa = self.slot_kind.iter().filter(|k| k.0).count();
+        let n_full = N_SLOT - n_swa;
+        let row_bytes = HD * self.kvb;
+
+        let swa_len = n_past.min(EXT);
+        let kv_swa = {
+            let buf = self.kv_swa.borrow();
+            // SAFETY: `buf` keeps `self.kv_swa` borrowed and holds `buf.length()` valid shared bytes.
+            let raw = unsafe {
+                std::slice::from_raw_parts(buf.contents().as_ptr() as *const u8, buf.length())
+            };
+            checkpoint::kv_pack_stride(swa_len, self.swa_cap.get(), n_swa * 2 * NKV, row_bytes, raw)?
+        };
+        let kv_full = {
+            let buf = self.kv_full.borrow();
+            // SAFETY: `buf` keeps `self.kv_full` borrowed and holds `buf.length()` valid shared bytes.
+            let raw = unsafe {
+                std::slice::from_raw_parts(buf.contents().as_ptr() as *const u8, buf.length())
+            };
+            checkpoint::kv_pack_stride(n_past, self.full_cap.get(), n_full * 2 * NKV, row_bytes, raw)?
+        };
+        let mut tokens = Vec::with_capacity(n_past);
+        for i in 0..n_past {
+            tokens.push(self.token_at(i));
+        }
+        Ok(EngineCheckpoint {
+            n_past,
+            kv8: self.kv8,
+            cs,
+            kv_swa,
+            kv_full,
+            tokens,
+        })
+    }
+
+    /// Restore a full hybrid [`EngineCheckpoint`], growing the GPU KV buffers if needed.
+    /// Nothing may be in flight on the GPU.
+    pub fn restore_checkpoint(&self, ckpt: &EngineCheckpoint) -> Result<(), String> {
+        checkpoint::validate_restore_meta(
+            ckpt.n_past,
+            self.max_ctx,
+            ckpt.kv8,
+            self.kv8,
+            ckpt.cs.len(),
+            self.cs.length(),
+            ckpt.tokens.len(),
+        )?;
+        self.tier_reset();
+        if ckpt.n_past > 0 {
+            self.reserve(ckpt.n_past, false);
+        }
+        let n_swa = self.slot_kind.iter().filter(|k| k.0).count();
+        let n_full = N_SLOT - n_swa;
+        let row_bytes = HD * self.kvb;
+        let swa_len = ckpt.n_past.min(EXT);
+        {
+            let buf = self.kv_swa.borrow_mut();
+            // SAFETY: `buf` holds the exclusive borrow of `self.kv_swa`; `kv_unpack_stride` checks bounds.
+            let raw = unsafe {
+                std::slice::from_raw_parts_mut(buf.contents().as_ptr() as *mut u8, buf.length())
+            };
+            checkpoint::kv_unpack_stride(
+                swa_len,
+                self.swa_cap.get(),
+                n_swa * 2 * NKV,
+                row_bytes,
+                &ckpt.kv_swa,
+                raw,
+            )?;
+        }
+        {
+            let buf = self.kv_full.borrow_mut();
+            // SAFETY: `buf` holds the exclusive borrow of `self.kv_full`; `kv_unpack_stride` checks bounds.
+            let raw = unsafe {
+                std::slice::from_raw_parts_mut(buf.contents().as_ptr() as *mut u8, buf.length())
+            };
+            checkpoint::kv_unpack_stride(
+                ckpt.n_past,
+                self.full_cap.get(),
+                n_full * 2 * NKV,
+                row_bytes,
+                &ckpt.kv_full,
+                raw,
+            )?;
+        }
+        // SAFETY: `validate_restore_meta` verified `ckpt.cs.len() == self.cs.length()`.
+        unsafe {
+            std::ptr::copy_nonoverlapping(
+                ckpt.cs.as_ptr(),
+                self.cs.contents().as_ptr() as *mut u8,
+                ckpt.cs.len(),
+            );
+        }
+        if !ckpt.tokens.is_empty() {
+            self.set_tokens(0, &ckpt.tokens);
+        }
+        Ok(())
     }
     /// Score every far key (older than one window at context `n`) of the full-attention slots by the attention it received
     /// from a sample of the prompt's own queries, keep the best `keep` share per (slot, group) and optionally one summary
@@ -2249,11 +3197,29 @@ impl Engine {
     }
 
     pub fn set_tokens(&self, start: usize, toks: &[u32]) {
+        bounds::validate_set_tokens(start, toks, self.max_ctx, self.tok_embd.rows)
+            .unwrap_or_else(|e| panic!("{e}"));
+        let cap = self.toks.length() / std::mem::size_of::<i32>();
+        assert!(
+            start + toks.len() <= cap,
+            "set_tokens range [{start}..{}) exceeds backing buffer capacity {cap}",
+            start + toks.len()
+        );
         let p = self.toks.contents().as_ptr() as *mut i32;
-        for (i, &t) in toks.iter().enumerate() { unsafe { *p.add(start + i) = t as i32; } }
+        for (i, &t) in toks.iter().enumerate() {
+            // SAFETY: `validate_set_tokens` and the backing-buffer check above guarantee
+            // `start + i < cap` (`self.toks` holds `cap` `i32`s) and `t <= i32::MAX as u32`.
+            unsafe { *p.add(start + i) = t as i32; }
+        }
     }
     pub fn arena(&self, off: u32, n: usize) -> Vec<f32> {
-        unsafe { std::slice::from_raw_parts((self.act.borrow().contents().as_ptr() as *const f32).add(off as usize), n).to_vec() }
+        let buf = self.act.borrow();
+        let cap_f32 = buf.length() / std::mem::size_of::<f32>();
+        bounds::validate_arena_range(off as usize, n, cap_f32)
+            .unwrap_or_else(|e| panic!("{e}"));
+        // SAFETY: `buf` keeps the `RefCell<Buf>` borrowed and `validate_arena_range`
+        // verified `off as usize + n <= cap_f32`.
+        unsafe { std::slice::from_raw_parts((buf.contents().as_ptr() as *const f32).add(off as usize), n).to_vec() }
     }
     /// expert ids chosen by each of the 48 layer executions of the last decode step
     pub fn routes(&self) -> Vec<[u8; TOPK]> {
@@ -2269,10 +3235,10 @@ impl Engine {
         };
         [cls(0), cls(1)]
     }
-    /// The register epilogues of the fp16 kernels assume how the tensor ops spread their accumulators over threads
-    /// (see the comment above k_gemm_sg in prefill.metal).
-    fn layout_ok(&self) -> bool {
-        {
+    /// Detect how `mpp::tensor_ops::matmul2d` lays out register accumulators on this GPU/OS
+    /// (see the comments above `k_attn_h` and `k_gemm_sg` in `prefill.metal`).
+    fn detect_layout(&self) -> AccumLayout {
+        let sg_lay = {
             let out_off = self.ba.get().yd;
             let cb = self.gpu.cmd();
             let e = Enc::new(&cb);
@@ -2280,20 +3246,13 @@ impl Engine {
             e.pso(&self.gpu.pso("k_layout_sg")); e.bytes(&out_off, 5);
             e.dispatch((1, 1, 1), 32);
             e.end(); cb.commit(); cb.waitUntilCompleted();
+            // SAFETY: `k_layout_sg` wrote `32 * 64` i32s at `yd` inside `self.act` before `waitUntilCompleted()`.
             let o = unsafe { std::slice::from_raw_parts((self.act.borrow().contents().as_ptr() as *const i32).add(out_off as usize), 32 * 64) };
-            for t in 0..32 {
-                if o[t * 64 + 63] != 32 { return false; }
-                let rt = |i: usize| (o[t * 64 + i] >> 16, o[t * 64 + i] & 0xffff);
-                for q in 0..8 {
-                    let (r0, t0) = rt(4 * q);
-                    if o[t * 64 + 4 * q] < 0 || r0 % 4 != 0 || t0 >= 16 { return false; }
-                    for e in 1..4 { if rt(4 * q + e) != (r0 + e as i32, t0) { return false; } }
-                    if q < 4 && (r0 >= 32 || rt(4 * q + 16) != (r0 + 32, t0)) { return false; }
-                }
-            }
-        }
-        // attention P.V accumulators: 16 per thread, quads of 4 consecutive dims of one query row
-        {
+            classify_sg_layout(o)
+        };
+        if sg_lay == AccumLayout::Unsupported { return AccumLayout::Unsupported; }
+        // attention P.V accumulators: 16 per thread
+        let att_lay = {
             let out_off = self.ba.get().yd;
             let cb = self.gpu.cmd();
             let e = Enc::new(&cb);
@@ -2301,21 +3260,69 @@ impl Engine {
             e.pso(&self.gpu.pso("k_layout_att")); e.bytes(&out_off, 5);
             e.dispatch((1, 1, 1), 256);
             e.end(); cb.commit(); cb.waitUntilCompleted();
+            // SAFETY: `k_layout_att` wrote `256 * 64` i32s at `yd` inside `self.act` before `waitUntilCompleted()`.
             let o = unsafe { std::slice::from_raw_parts((self.act.borrow().contents().as_ptr() as *const i32).add(out_off as usize), 256 * 64) };
-            for t in 0..256 {
-                if o[t * 64 + 63] != 16 { return false; }
-                for q in 0..4 {
-                    let (d0, r0) = (o[t * 64 + 4 * q] >> 16, o[t * 64 + 4 * q] & 0xffff);
-                    if o[t * 64 + 4 * q] < 0 || d0 % 4 != 0 { return false; }
-                    for e in 1..4 { if o[t * 64 + 4 * q + e] != ((d0 + e as i32) << 16 | r0) { return false; } }
-                }
-            }
-        }
-        true
+            classify_att_layout(o)
+        };
+        if sg_lay == att_lay { sg_lay } else { AccumLayout::Unsupported }
     }
-    pub fn token_at(&self, i: usize) -> u32 { unsafe { *(self.toks.contents().as_ptr() as *const i32).add(i) as u32 } }
-    pub fn logits(&self) -> &[f32] {
-        unsafe { std::slice::from_raw_parts((self.act.borrow().contents().as_ptr() as *const f32).add(self.ar.logits as usize), self.n_vocab) }
+    #[inline] pub fn is_pair(&self) -> bool { self.accum_layout == AccumLayout::Pair }
+    #[inline] pub fn sg_kernel(&self, quad: &'static str, pair: &'static str) -> &'static str {
+        if self.is_pair() { pair } else { quad }
+    }
+    #[inline] fn moe_cls(&self) -> &'static [(&'static str, usize, usize); NTC] {
+        if self.is_pair() { &MOE_CLS_P } else { &MOE_CLS }
+    }
+    pub fn token_at(&self, i: usize) -> u32 {
+        bounds::validate_token_at(i, self.max_ctx).unwrap_or_else(|e| panic!("{e}"));
+        let cap = self.toks.length() / std::mem::size_of::<i32>();
+        assert!(i < cap, "token_at index {i} exceeds backing buffer capacity {cap}");
+        // SAFETY: `validate_token_at` and the backing-buffer check above guarantee `i < cap`,
+        // where `self.toks` holds `cap` `i32` elements.
+        unsafe { *(self.toks.contents().as_ptr() as *const i32).add(i) as u32 }
+    }
+
+    /// Non-blocking readback of GPU-fused `(margin, entropy)` telemetry written alongside `token_at(i)`.
+    pub fn telemetry_at(&self, i: usize) -> StepTelemetry {
+        bounds::validate_token_at(i, self.max_ctx).unwrap_or_else(|e| panic!("{e}"));
+        let cap = self.telemetry.length() / std::mem::size_of::<u32>();
+        assert!(i < cap, "telemetry_at index {i} exceeds backing buffer capacity {cap}");
+        // SAFETY: `validate_token_at` and the backing-buffer check above guarantee `i < cap`,
+        // where `self.telemetry` holds `cap` `u32` packed `half2` elements.
+        let packed = unsafe { *(self.telemetry.contents().as_ptr() as *const u32).add(i) };
+        unpack_telemetry(packed)
+    }
+
+    pub fn logits(&self) -> Logits<'_> {
+        Logits::new(self.act.borrow(), self.ar.logits as usize, self.n_vocab)
+    }
+
+    /// Borrow the last-step logits mutably (zero-copy) for in-place logit hooks / grammar masks.
+    pub fn logits_mut(&self) -> LogitsMut<'_> {
+        LogitsMut::new(self.act.borrow_mut(), self.ar.logits as usize, self.n_vocab)
+    }
+
+    /// Read a single logit value directly from the activation buffer without copying.
+    /// Returns `f32::NAN` if `tok >= self.n_vocab`.
+    #[inline]
+    pub fn logit_at(&self, tok: usize) -> f32 {
+        if tok >= self.n_vocab {
+            return f32::NAN;
+        }
+        let buf = self.act.borrow();
+        let cap_f32 = buf.length() / std::mem::size_of::<f32>();
+        let idx = (self.ar.logits as usize)
+            .checked_add(tok)
+            .expect("logit_at offset overflow");
+        assert!(
+            idx < cap_f32,
+            "logit_at index {idx} exceeds activation buffer capacity {cap_f32} f32s"
+        );
+        let base = buf.contents().as_ptr() as *const f32;
+        // SAFETY: `buf` holds the shared `RefCell<Buf>` borrow for the duration of the read,
+        // Metal `StorageModeShared` buffers are page-aligned (>= align_of::<f32>()), and
+        // `idx < cap_f32` guarantees `base.add(idx)` is in bounds of `self.act`.
+        unsafe { *base.add(idx) }
     }
 
     /// micro-benchmark a Q4_K matvec variant over the gate_up expert weights of every layer (no cache reuse)
@@ -2750,8 +3757,8 @@ impl Engine {
                 let mut ga = GemmHArgs { nseg: 1, t: bt as u32, ..Default::default() };
                 ga.seg[0] = sg;
                 let tiles = w.rows.div_ceil(64) as usize;
-                if bt > 64 { e.pso(&self.gpu.pso("k_gemm_sg8")); e.bytes(&ga, 5); e.dispatch((bt.div_ceil(128), tiles, 1), 256); }
-                else { e.pso(&self.gpu.pso("k_gemm_sg4")); e.bytes(&ga, 5); e.dispatch((1, tiles, 1), 128); }
+                if bt > 64 { e.pso(&self.gpu.pso(self.sg_kernel("k_gemm_sg8", "k_gemm_sg8_p"))); e.bytes(&ga, 5); e.dispatch((bt.div_ceil(128), tiles, 1), 256); }
+                else { e.pso(&self.gpu.pso(self.sg_kernel("k_gemm_sg4", "k_gemm_sg4_p"))); e.bytes(&ga, 5); e.dispatch((1, tiles, 1), 128); }
                 e.end(); cb.commit(); cb.waitUntilCompleted();
                 if rep > 0 { best = best.min(cb.GPUEndTime() - cb.GPUStartTime()); }
             }
@@ -2786,7 +3793,7 @@ impl Engine {
             e.buf(&self.pb, 0, 1);
         }
         e.buf(&self.act.borrow(), 0, 2); e.buf(&self.kv_swa.borrow(), 0, 3); e.buf(&self.cs, 0, 4); e.buf(&self.toks, 0, 6);
-        e.buf(&self.ctr, 0, 7);
+        e.buf(&self.ctr, 0, 7); e.buf(&self.telemetry, 0, 8);
     }
 
     pub(crate) fn seg(w: &QW, in_off: u32, out_off: u32) -> Seg {
@@ -3077,6 +4084,7 @@ impl Engine {
             let nparts = 128u32;
             let am = ArgmaxArgs { logits_off: ar.logits, n: self.n_vocab as u32, part_off: ar.amax, nparts, out_index: pos as u32 + 1, pad: [0; 3] };
             self.go(e, C_ARGMAX, "k_argmax1", &am, (nparts as usize, 1, 1), 1024);
+            e.buf(&self.telemetry, 0, 8);
             self.go(e, C_ARGMAX, "k_argmax2", &am, (1, 1, 1), 32);
         } else if logits && !argmax && tap_slot.is_some() {
             // Fast GPU top-64 extraction for K=0 stochastic decode (0.06 ms vs 0.80 ms CPU full-vocab scan!)
@@ -3349,8 +4357,8 @@ impl Engine {
                 ga.job[i] = CtrlGfJob { gain_w: lw.gain[c], forget_w: lw.forget[c], gh_off: b.gh[c], u_off: u, m_off: m, raw_off: b.gain_o[c], pad: [0; 2] };
             }
             if t <= 8 { self.go(e, C_CTRLA, "k_ctrl_gf_verify", &ga, (E / 32, jobs.len(), 1), 256); }
-            else if t > 64 { self.go(e, C_CTRLA, "k_ctrl_gf", &ga, (t.div_ceil(128), jobs.len() * (E / 32), 1), 256); }
-            else { self.go(e, C_CTRLA, "k_ctrl_gf4", &ga, (1, jobs.len() * (E / 32), 1), 128); }
+            else if t > 64 { self.go(e, C_CTRLA, self.sg_kernel("k_ctrl_gf", "k_ctrl_gf_p"), &ga, (t.div_ceil(128), jobs.len() * (E / 32), 1), 256); }
+            else { self.go(e, C_CTRLA, self.sg_kernel("k_ctrl_gf4", "k_ctrl_gf4_p"), &ga, (1, jobs.len() * (E / 32), 1), 128); }
         } else {
             let down: Vec<GSeg> = jobs.iter().map(|&(c, _, _, _, _)| pb(lw.down[c], 64, (2 * E) as u32, b.cat_u[c], b.cat_m[c], b.ctrlg[c])).collect();
             self.gemm(e, C_CTRLD, &down, t);
@@ -3436,8 +4444,8 @@ impl Engine {
         let mut a = GemmHArgs { nseg: segs.len() as u32, t: t as u32, ..Default::default() };
         let mut tiles = 0u32;
         for (i, sg) in segs.iter().enumerate() { a.seg[i] = *sg; a.seg[i].tile_start = tiles; tiles += sg.nrows.div_ceil(64); }
-        if t > 64 { self.go(e, cls, "k_gemm_sg8", &a, (t.div_ceil(128), tiles as usize, 1), 256); }
-        else { self.go(e, cls, "k_gemm_sg4", &a, (1, tiles as usize, 1), 128); }
+        if t > 64 { self.go(e, cls, self.sg_kernel("k_gemm_sg8", "k_gemm_sg8_p"), &a, (t.div_ceil(128), tiles as usize, 1), 256); }
+        else { self.go(e, cls, self.sg_kernel("k_gemm_sg4", "k_gemm_sg4_p"), &a, (1, tiles as usize, 1), 128); }
     }
     pub(crate) fn hseg(w: &QW, xh: u32, out: u32) -> HSeg {
         HSeg { w_lo: w.off as u32, w_hi: (w.off >> 32) as u32, row_bytes: w.row_bytes, wtype: w.ty, nrows: w.rows, k: w.k, xh_off: xh, out_off: out, ldo: w.rows, ..Default::default() }
@@ -3553,6 +4561,7 @@ impl Engine {
                 let nparts = 128u32;
                 let am = ArgmaxArgs { logits_off: ar.logits, n: self.n_vocab as u32, part_off: ar.amax, nparts, out_index: (p0 + t) as u32, pad: [0; 3] };
                 self.go(&e, C_ARGMAX, "k_argmax1", &am, (nparts as usize, 1, 1), 1024);
+                e.buf(&self.telemetry, 0, 8);
                 self.go(&e, C_ARGMAX, "k_argmax2", &am, (1, 1, 1), 32);
             }
         }
@@ -3704,9 +4713,9 @@ impl Engine {
         if hatt {
             let ah = AttnBArgs { t: nn_, p0: (p0 + ts) as u32, qp_off: sh(b.qp, NH * HD / 2), rp_off: sh(b.rp, NH * NREL), sink_off: sh(b.sink, NH),
                                  gate_off: sh(b.gate, if qgh { NH * HD / 2 } else { NH * HD }), out_off: sh(b.agh, NH * HD / 2), ghalf: qgh as u32, ..aa };
-            self.go(e, C_ATTN, "k_attn_h", &ah, (n.div_ceil(32), NH, 1), 256);
+            self.go(e, C_ATTN, self.sg_kernel("k_attn_h", "k_attn_h_p"), &ah, (n.div_ceil(32), NH, 1), 256);
         }
-        else if self.tensor { self.go(e, C_ATTN, "k_attn_bt", &aa, (t.div_ceil(32), NH, 1), 256); }
+        else if self.tensor && self.gpu.dev.maxThreadgroupMemoryLength() >= 49152 { self.go(e, C_ATTN, "k_attn_bt", &aa, (t.div_ceil(32), NH, 1), 256); }
         else { self.go(e, C_ATTN, "k_attn_b", &aa, (t.div_ceil(8), NKV, 1), 128); }
         // ---- output projection + post-conv (+ residual)
         if self.hgemm {
@@ -3793,7 +4802,7 @@ impl Engine {
                     }
                     e.barrier();
                 } else {
-                    for (c, (name, _, tg)) in MOE_CLS.iter().enumerate() {
+                    for (c, (name, _, tg)) in self.moe_cls().iter().enumerate() {
                         let g = MoeGemmHArgs {
                             w_lo: l.gu.off as u32, w_hi: (l.gu.off >> 32) as u32, expert_bytes: l.gu.expert_bytes as u32, row_bytes: l.gu.row_bytes,
                             wtype: l.gu.ty, nrows: (2 * FF) as u32, k: es, xh_off: b.xgh, tiles_off: b.tl[c], ntiles_off: b.ind + (c * 4) as u32,
@@ -3806,7 +4815,7 @@ impl Engine {
                 }
             }
             if self.skip.get() & (1 << C_DOWN) == 0 {
-                for (c, (name, _, tg)) in MOE_CLS.iter().enumerate() {
+                for (c, (name, _, tg)) in self.moe_cls().iter().enumerate() {
                     let d = MoeGemmHArgs {
                         w_lo: l.dn.off as u32, w_hi: (l.dn.off >> 32) as u32, expert_bytes: l.dn.expert_bytes as u32, row_bytes: l.dn.row_bytes,
                         wtype: l.dn.ty, nrows: es, k: FF as u32, xh_off: b.acth, tiles_off: b.tl[c], ntiles_off: b.ind + (c * 4) as u32,

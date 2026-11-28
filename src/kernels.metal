@@ -6,6 +6,11 @@
 #include <MetalPerformancePrimitives/MetalPerformancePrimitives.h>
 using namespace metal;
 
+// Finite negative sentinel safe under MTLMathMode::Fast (avoids finite-math-only
+// miscompilation of -INFINITY / == -INFINITY while exp(NEG_INF_F - m) == 0.0f).
+constant float NEG_INF_F   = -1e30f;
+constant float NEG_INF_CMP = -1e29f;
+
 #define E      2304
 #define NH     24
 #define NKV    8
@@ -78,7 +83,7 @@ inline float tg_max(float v, threadgroup float * sh, ushort sg, ushort lane, ush
     threadgroup_barrier(mem_flags::mem_threadgroup);
     if (lane == 0) sh[sg] = v;
     threadgroup_barrier(mem_flags::mem_threadgroup);
-    float r = lane < nsg ? sh[lane] : -INFINITY;
+    float r = lane < nsg ? sh[lane] : NEG_INF_F;
     return simd_max(r);
 }
 
@@ -281,9 +286,9 @@ kernel void k_mix(device const uchar * PB [[buffer(1)]], device float * A [[buff
         for (uint i = 0; i < 6; i++) rr[i] = rsqrt(red[i * 5] / E + 1e-6f);
         #pragma unroll
         for (uint q = 0; q < 4; q++) {
-            float sc[6], mx = -INFINITY;
+            float sc[6], mx = NEG_INF_F;
             #pragma unroll
-            for (uint i = 0; i < 6; i++) { sc[i] = i < nS ? rr[i] * red[i * 5 + 1 + q] * (1.0f / 48.0f) : -INFINITY; mx = max(mx, sc[i]); }
+            for (uint i = 0; i < 6; i++) { sc[i] = i < nS ? rr[i] * red[i * 5 + 1 + q] * (1.0f / 48.0f) : NEG_INF_F; mx = max(mx, sc[i]); }
             float den = 0;
             #pragma unroll
             for (uint i = 0; i < 6; i++) { sc[i] = i < nS ? exp(sc[i] - mx) : 0.0f; den += sc[i]; }
@@ -344,7 +349,7 @@ inline void topk_sg(device float * A, device const uchar * PB, uint logits_off, 
         const float mv = simd_max(bv);
         const int win = simd_min((bv == mv) ? (int) (lane * 4 + bi) : 1 << 20);
         const float pw = simd_shuffle(pr[win % 4], (ushort) (win / 4));
-        if ((int) (lane * 4 + bi) == win) sel[bi] = -INFINITY;
+        if ((int) (lane * 4 + bi) == win) sel[bi] = NEG_INF_F;
         if (lane == (ushort) k) { myid = win; myw = pw; }
         wsum += pw;
     }
@@ -595,7 +600,7 @@ kernel void k_attn(device const uchar * PB [[buffer(1)]], device float * A [[buf
     device const float * relb = (device const float *) (PB + a.relbias_w);
     // ---- barrier-free per-simdgroup online softmax over 8-key blocks (4 lanes per key for the scores)
     const ushort kk = lane / 4, pp = lane % 4;
-    float m[3] = {-INFINITY, -INFINITY, -INFINITY}, l[3] = {0, 0, 0};
+    float m[3] = {NEG_INF_F, NEG_INF_F, NEG_INF_F}, l[3] = {0, 0, 0};
     float4 o[3] = {0, 0, 0};
     float4 rl[3];
     for (int h = 0; h < 3; h++) rl[h] = *(threadgroup const float4 *) (&rs[h][pp * 4]);
@@ -638,7 +643,7 @@ kernel void k_attn(device const uchar * PB [[buffer(1)]], device float * A [[buf
         for (int h = 0; h < 3; h++) {
             float t = acc[h];
             t += simd_shuffle_xor(t, 1); t += simd_shuffle_xor(t, 2);
-            t = valid ? t - sink[h] : -INFINITY;
+            t = valid ? t - sink[h] : NEG_INF_F;
             const float mx = max(m[h], simd_max(t));
             sc_[h] = exp(m[h] - mx);
             pr[h] = exp(t - mx);
@@ -672,11 +677,11 @@ kernel void k_attn(device const uchar * PB [[buffer(1)]], device float * A [[buf
     for (int h = 0; h < 3; h++) os_[sg][h][lane] = o[h];
     threadgroup_barrier(mem_flags::mem_threadgroup);
     for (int h = 0; h < 3; h++) {
-        float M = -INFINITY;
+        float M = NEG_INF_F;
         for (int s2 = 0; s2 < 4; s2++) M = max(M, ms_[s2][h]);
         float L = 0, O = 0;
         for (int s2 = 0; s2 < 4; s2++) {
-            const float w = ms_[s2][h] == -INFINITY ? 0.0f : exp(ms_[s2][h] - M);
+            const float w = ms_[s2][h] <= NEG_INF_CMP ? 0.0f : exp(ms_[s2][h] - M);
             L += w * ls_[s2][h];
             O += w * ((threadgroup const float *) os_[s2][h])[tid];
         }
@@ -750,7 +755,7 @@ kernel void k_topk(device const uchar * PB [[buffer(1)]], device float * A [[buf
         const float mv = simd_max(bv);
         const int win = simd_min((bv == mv) ? (int) (lane * 4 + bi) : 1 << 20);
         const float pw = simd_shuffle(pr[win % 4], (ushort) (win / 4));
-        if ((int) (lane * 4 + bi) == win) sel[bi] = -INFINITY;
+        if ((int) (lane * 4 + bi) == win) sel[bi] = NEG_INF_F;
         if (lane == (ushort) k) { myid = win; myw = pw; }
         wsum += pw;
     }
@@ -839,37 +844,117 @@ kernel void k_moe_down(device const uchar * W [[buffer(0)]], device const uchar 
 }
 
 // ---------------------------------------------------------------------------------------------
-// argmax over logits (two stages). stage 1: grid G TGs x 1024 threads -> partial (val, idx). stage 2: 1 TG.
+// argmax + uncertainty telemetry over logits (two stages).
+// stage 1: grid G TGs x 1024 threads -> partial (max1, idx1, max2, sum_exp, sum_dx_exp).
+// stage 2: 1 TG (32 lanes) -> writes toks[out_index] and packed half2(margin, entropy) to telem[out_index].
 struct ArgmaxArgs { uint logits_off, n, part_off, nparts, out_index; uint pad0, pad1, pad2; };
 
 kernel void k_argmax1(device float * A [[buffer(2)]], constant ArgmaxArgs & a [[buffer(5)]],
                       uint tg [[threadgroup_position_in_grid]], uint ntg [[threadgroups_per_grid]], ushort tid [[thread_index_in_threadgroup]],
                       ushort sg [[simdgroup_index_in_threadgroup]], ushort lane [[thread_index_in_simdgroup]]) {
-    threadgroup float bv[32]; threadgroup int bi[32];
-    float best = -INFINITY; int idx = 0;
-    for (uint i = tg * 1024 + tid; i < a.n; i += ntg * 1024) { const float v = A[a.logits_off + i]; if (v > best) { best = v; idx = i; } }
-    const float m = simd_max(best);
-    int c = best == m ? idx : 0x7fffffff; c = simd_min(c);
-    if (lane == 0) { bv[sg] = m; bi[sg] = c; }
+    threadgroup float bm1[32], bm2[32], bz[32], bw[32];
+    threadgroup int bi1[32];
+    float max1 = NEG_INF_F, max2 = NEG_INF_F, z = 0.0f, w = 0.0f;
+    int idx1 = 0x7fffffff;
+    for (uint i = tg * 1024 + tid; i < a.n; i += ntg * 1024) {
+        const float v = A[a.logits_off + i];
+        if (v > max1) {
+            max2 = max1;
+            if (z > 0.0f) {
+                const float d = max1 - v;
+                if (d > -88.0f) { const float sc = exp(d); w = sc * (w + d * z); z = sc * z + 1.0f; }
+                else { z = 1.0f; w = 0.0f; }
+            } else { z = 1.0f; w = 0.0f; }
+            max1 = v; idx1 = (int) i;
+        } else if (v > NEG_INF_F) {
+            if (v > max2) max2 = v;
+            const float d = v - max1;
+            if (d > -88.0f) { const float sc = exp(d); z += sc; w += d * sc; }
+        }
+    }
+    const float m1 = simd_max(max1);
+    const int c1 = simd_min(max1 == m1 ? idx1 : 0x7fffffff);
+    const float m2 = simd_max((max1 == m1 && idx1 == c1) ? max2 : max1);
+    float zl = 0.0f, wl = 0.0f;
+    if (z > 0.0f) {
+        const float d = max1 - m1;
+        if (d > -88.0f) { const float sc = exp(d); zl = sc * z; wl = sc * (w + d * z); }
+    }
+    const float zs = simd_sum(zl), ws = simd_sum(wl);
+    if (lane == 0) { bm1[sg] = m1; bi1[sg] = c1; bm2[sg] = m2; bz[sg] = zs; bw[sg] = ws; }
     threadgroup_barrier(mem_flags::mem_threadgroup);
     if (sg == 0) {
-        float v = bv[lane]; int ii = bi[lane];
-        const float m2 = simd_max(v);
-        int c2 = v == m2 ? ii : 0x7fffffff; c2 = simd_min(c2);
-        if (lane == 0) { A[a.part_off + 2 * tg] = m2; A[a.part_off + 2 * tg + 1] = as_type<float>(c2); }
+        const float v1 = bm1[lane], v2 = bm2[lane], vz = bz[lane], vw = bw[lane];
+        const int ii = bi1[lane];
+        const float gm1 = simd_max(v1);
+        const int gc1 = simd_min(v1 == gm1 ? ii : 0x7fffffff);
+        const float gm2 = simd_max((v1 == gm1 && ii == gc1) ? v2 : v1);
+        float gzl = 0.0f, gwl = 0.0f;
+        if (vz > 0.0f) {
+            const float d = v1 - gm1;
+            if (d > -88.0f) { const float sc = exp(d); gzl = sc * vz; gwl = sc * (vw + d * vz); }
+        }
+        const float gzs = simd_sum(gzl), gws = simd_sum(gwl);
+        if (lane == 0) {
+            const uint p = a.part_off + 5 * tg;
+            A[p] = gm1; A[p + 1] = as_type<float>(gc1); A[p + 2] = gm2; A[p + 3] = gzs; A[p + 4] = gws;
+        }
     }
 }
 
-kernel void k_argmax2(device float * A [[buffer(2)]], constant ArgmaxArgs & a [[buffer(5)]], device int * toks [[buffer(6)]],
+kernel void k_argmax2(device float * A [[buffer(2)]], constant ArgmaxArgs & a [[buffer(5)]],
+                      device int * toks [[buffer(6)]], device uint * telem [[buffer(8)]],
                       ushort lane [[thread_index_in_simdgroup]]) {
-    float best = -INFINITY; int idx = 0x7fffffff;
+    float max1 = NEG_INF_F, max2 = NEG_INF_F, z = 0.0f, w = 0.0f;
+    int idx1 = 0x7fffffff;
     for (uint i = lane; i < a.nparts; i += 32) {
-        const float v = A[a.part_off + 2 * i]; const int ii = as_type<int>(A[a.part_off + 2 * i + 1]);
-        if (v > best || (v == best && ii < idx)) { best = v; idx = ii; }
+        const uint p = a.part_off + 5 * i;
+        const float v1 = A[p];
+        const int ii = as_type<int>(A[p + 1]);
+        const float v2 = A[p + 2];
+        const float vz = A[p + 3];
+        const float vw = A[p + 4];
+        if (v1 > max1 || (v1 == max1 && ii < idx1)) {
+            max2 = max(max1, v2);
+            if (vz > 0.0f) {
+                const float d = max1 - v1;
+                if (z > 0.0f && d > -88.0f) {
+                    const float sc = exp(d);
+                    w = vw + sc * (w + d * z);
+                    z = vz + sc * z;
+                } else {
+                    z = vz; w = vw;
+                }
+            }
+            max1 = v1; idx1 = ii;
+        } else if (v1 > NEG_INF_F) {
+            if (v1 > max2) max2 = v1;
+            if (vz > 0.0f) {
+                const float d = v1 - max1;
+                if (d > -88.0f) {
+                    const float sc = exp(d);
+                    z += sc * vz;
+                    w += sc * (vw + d * vz);
+                }
+            }
+        }
     }
-    const float m = simd_max(best);
-    int c = best == m ? idx : 0x7fffffff; c = simd_min(c);
-    if (lane == 0) toks[a.out_index] = c;
+    const float gm1 = simd_max(max1);
+    const int gc1 = simd_min(max1 == gm1 ? idx1 : 0x7fffffff);
+    const float gm2 = simd_max((max1 == gm1 && idx1 == gc1) ? max2 : max1);
+    float zl = 0.0f, wl = 0.0f;
+    if (z > 0.0f) {
+        const float d = max1 - gm1;
+        if (d > -88.0f) { const float sc = exp(d); zl = sc * z; wl = sc * (w + d * z); }
+    }
+    const float gz = simd_sum(zl);
+    const float gw = simd_sum(wl);
+    if (lane == 0) {
+        toks[a.out_index] = (gc1 == 0x7fffffff) ? 0 : gc1;
+        const float margin = (gm2 > NEG_INF_CMP && gm1 > NEG_INF_CMP) ? clamp(gm1 - gm2, 0.0f, 65504.0f) : 0.0f;
+        const float ent = gz > 0.0f ? clamp(log(gz) - gw / gz, 0.0f, 65504.0f) : 0.0f;
+        telem[a.out_index] = as_type<uint>(half2(half(margin), half(ent)));
+    }
 }
 
 // ---------------------------------------------------------------------------------------------

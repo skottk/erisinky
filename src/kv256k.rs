@@ -618,7 +618,7 @@ impl OptArena {
         let mut ol_b1 = scratch0;
         d.b1_fout = take(&mut ol_b1, E);
         d.b1_logits = take(&mut ol_b1, n_vocab_pad.max(n_vocab));
-        d.b1_amax = take(&mut ol_b1, 2 * 256);
+        d.b1_amax = take(&mut ol_b1, 5 * 256);
 
         d.end = oa.max(of).max(ol).max(ol_b1);
         d
@@ -737,8 +737,8 @@ fn enc_gemm_h_sk(eng: &Engine, e: &Enc, skip: u32, cls: u32, segs: &[HSeg], t: u
         a.seg[i].tile_start = tiles;
         tiles += sg.nrows.div_ceil(64);
     }
-    if t > 64 { enc_go(eng, e, skip, cls, "k_gemm_sg8", &a, (t.div_ceil(128), tiles as usize, 1), 256); }
-    else { enc_go(eng, e, skip, cls, "k_gemm_sg4", &a, (t.div_ceil(64), tiles as usize, 1), 128); }
+    if t > 64 { enc_go(eng, e, skip, cls, eng.sg_kernel("k_gemm_sg8", "k_gemm_sg8_p"), &a, (t.div_ceil(128), tiles as usize, 1), 256); }
+    else { enc_go(eng, e, skip, cls, eng.sg_kernel("k_gemm_sg4", "k_gemm_sg4_p"), &a, (t.div_ceil(64), tiles as usize, 1), 128); }
 }
 
 fn enc_ctrl_b(eng: &Engine, e: &Enc, skip: u32, d: &OptArena, lw: &LoopW, jobs: &[(usize, u32, u32, u32)], t: usize, hout: &[u32]) {
@@ -753,8 +753,8 @@ fn enc_ctrl_b(eng: &Engine, e: &Enc, skip: u32, d: &OptArena, lw: &LoopW, jobs: 
         ga.job[i] = CtrlGfJob { gain_w: lw.gain[c], forget_w: lw.forget[c], gh_off: d.gh[c], u_off: u, m_off: m, raw_off: d.gain_o[c], pad: [0; 2] };
     }
     if t <= 8 { enc_go(eng, e, skip, C_CTRLA, "k_ctrl_gf_verify", &ga, (E / 32, jobs.len(), 1), 256); }
-    else if t > 64 { enc_go(eng, e, skip, C_CTRLA, "k_ctrl_gf", &ga, (t.div_ceil(128), jobs.len() * (E / 32), 1), 256); }
-    else { enc_go(eng, e, skip, C_CTRLA, "k_ctrl_gf4", &ga, (t.div_ceil(64), jobs.len() * (E / 32), 1), 128); }
+    else if t > 64 { enc_go(eng, e, skip, C_CTRLA, eng.sg_kernel("k_ctrl_gf", "k_ctrl_gf_p"), &ga, (t.div_ceil(128), jobs.len() * (E / 32), 1), 256); }
+    else { enc_go(eng, e, skip, C_CTRLA, eng.sg_kernel("k_ctrl_gf4", "k_ctrl_gf4_p"), &ga, (t.div_ceil(64), jobs.len() * (E / 32), 1), 128); }
     let mut a = CtrlBArgs { n: jobs.len() as u32, ..Default::default() };
     for (i, &(c, _, _, nw)) in jobs.iter().enumerate() {
         a.job[i] = CtrlBJob { u_off: d.gain_o[c], m_off: u32::MAX, g_off: 0, f_off: 0, out_off: 0, norm_w: nw, h_off: hout[i] as i32, nof32: 1 };
@@ -848,16 +848,20 @@ fn enc_moe_dispatch(
     }
 
     let ntc = if cfg.use_6class { NTC_OPT } else { 4 };
+    let sg8 = eng.sg_kernel("k_moe_sg8", "k_moe_sg8_p");
+    let sg4 = eng.sg_kernel("k_moe_sg4", "k_moe_sg4_p");
+    let sg2 = eng.sg_kernel("k_moe_sg2", "k_moe_sg2_p");
+    let sg1 = eng.sg_kernel("k_moe_sg1", "k_moe_sg1_p");
     let gu_cls_6: [(&str, usize); NTC_OPT] = [
-        ("k_moe_sg8", 256), ("k_moe_sg4", 128), ("k_moe_sg2", 64), ("k_moe_sg1", 32),
+        (sg8, 256), (sg4, 128), (sg2, 64), (sg1, 32),
         (if cfg.use_dyn8 { "k_moe_dir_gu_dyn8" } else { "k_moe_dir_gu_dyn4" }, 128), ("k_moe_dir_gu1", 128),
     ];
     let dn_cls_6: [(&str, usize); NTC_OPT] = [
-        ("k_moe_sg8", 256), ("k_moe_sg4", 128), ("k_moe_sg2", 64), ("k_moe_sg1", 32),
+        (sg8, 256), (sg4, 128), (sg2, 64), (sg1, 32),
         (if cfg.use_dyn8 { "k_moe_dir_dn_dyn8" } else { "k_moe_dir_dn_dyn4" }, 128), ("k_moe_dir_dn1", 128),
     ];
-    let gu_cls_4: [(&str, usize); 4] = [("k_moe_sg8", 256), ("k_moe_sg4", 128), ("k_moe_dir_gu2", 128), ("k_moe_dir_gu1", 128)];
-    let dn_cls_4: [(&str, usize); 4] = [("k_moe_sg8", 256), ("k_moe_sg4", 128), ("k_moe_dir_dn2", 128), ("k_moe_dir_dn1", 128)];
+    let gu_cls_4: [(&str, usize); 4] = [(sg8, 256), (sg4, 128), ("k_moe_dir_gu2", 128), ("k_moe_dir_gu1", 128)];
+    let dn_cls_4: [(&str, usize); 4] = [(sg8, 256), (sg4, 128), ("k_moe_dir_dn2", 128), ("k_moe_dir_dn1", 128)];
     let gu_cls: &[(&str, usize)] = if cfg.use_6class { &gu_cls_6 } else { &gu_cls_4 };
     let dn_cls: &[(&str, usize)] = if cfg.use_6class { &dn_cls_6 } else { &dn_cls_4 };
 
@@ -1067,10 +1071,18 @@ impl MoEOptBench {
                 b: b_len as u32, seq_cs_off, seq_pos_off,
             };
             if b_len > 64 {
-                let wk = if cfg.use_hcs { "k_wo_post_sg8_hcs" } else { "k_wo_post_sg8" };
+                let wk = if cfg.use_hcs {
+                    eng.sg_kernel("k_wo_post_sg8_hcs", "k_wo_post_sg8_hcs_p")
+                } else {
+                    eng.sg_kernel("k_wo_post_sg8", "k_wo_post_sg8_p")
+                };
                 enc_go(eng, &e, skip, C_WO, wk, &wo, (b_len.div_ceil(128), E / 64, 1), 256);
             } else {
-                let wk = if cfg.use_hcs { "k_wo_post_sg4_hcs" } else { "k_wo_post_sg4" };
+                let wk = if cfg.use_hcs {
+                    eng.sg_kernel("k_wo_post_sg4_hcs", "k_wo_post_sg4_hcs_p")
+                } else {
+                    eng.sg_kernel("k_wo_post_sg4", "k_wo_post_sg4_p")
+                };
                 enc_go(eng, &e, skip, C_WO, wk, &wo, (1, E / 64, 1), 128);
             }
             if block_start { blks.push(cur_v); }
@@ -1137,8 +1149,8 @@ impl MoEOptBench {
             n_vocab: eng.n_vocab as u32, k: w.k, xh_off: da.fh, part_off: da.am_part,
             b: b_len as u32, nvch: nvch as u32, vstart: 0, vcount: 0,
         };
-        if b_len > 64 { enc_go(eng, &e, skip, C_LMHEAD, "k_lmhead_argmax_sg8", &la, (b_len.div_ceil(128), nvch, 1), 256); }
-        else { enc_go(eng, &e, skip, C_LMHEAD, "k_lmhead_argmax_sg4", &la, (1, nvch, 1), 128); }
+        if b_len > 64 { enc_go(eng, &e, skip, C_LMHEAD, eng.sg_kernel("k_lmhead_argmax_sg8", "k_lmhead_argmax_sg8_p"), &la, (b_len.div_ceil(128), nvch, 1), 256); }
+        else { enc_go(eng, &e, skip, C_LMHEAD, eng.sg_kernel("k_lmhead_argmax_sg4", "k_lmhead_argmax_sg4_p"), &la, (1, nvch, 1), 128); }
         let aa = ArgmaxBatchArgs { part_off: da.am_part, nvch: nvch as u32, out_base: 0, pad: 0 };
         enc_go(eng, &e, skip, C_ARGMAX, "k_argmax_batch", &aa, (b_len, 1, 1), 128);
         e.end();
@@ -5624,8 +5636,8 @@ impl<'a> Kv256kPool<'a> {
                 layer_slot: slot as u32, max_batch: self.cfg.max_active_batch as u32, convw_t_off: l.attn_post_conv_t,
                 b: b_len as u32, seq_cs_off: ml.seq_cs, seq_pos_off: ml.seq_pos,
             };
-            if b_len > 64 { enc_go(self.eng, &e, skip, C_WO, "k_wo_post_sg8_hcs", &wo, (b_len.div_ceil(128), E / 64, 1), 256); }
-            else { enc_go(self.eng, &e, skip, C_WO, "k_wo_post_sg4_hcs", &wo, (1, E / 64, 1), 128); }
+            if b_len > 64 { enc_go(self.eng, &e, skip, C_WO, self.eng.sg_kernel("k_wo_post_sg8_hcs", "k_wo_post_sg8_hcs_p"), &wo, (b_len.div_ceil(128), E / 64, 1), 256); }
+            else { enc_go(self.eng, &e, skip, C_WO, self.eng.sg_kernel("k_wo_post_sg4_hcs", "k_wo_post_sg4_hcs_p"), &wo, (1, E / 64, 1), 128); }
             if block_start { blks.push(cur_v); }
 
             // 5. FFN input + 6-class MoE + FP16 CS combine
@@ -5726,8 +5738,8 @@ impl<'a> Kv256kPool<'a> {
                 n_vocab: self.eng.n_vocab as u32, k: w.k, xh_off: da.fh, part_off: da.am_part,
                 b: b_len as u32, nvch: nvch as u32, vstart: 0, vcount: 0,
             };
-            if b_len > 64 { enc_go(self.eng, &e, skip, C_LMHEAD, "k_lmhead_argmax_sg8", &la, (b_len.div_ceil(128), nvch, 1), 256); }
-            else { enc_go(self.eng, &e, skip, C_LMHEAD, "k_lmhead_argmax_sg4", &la, (1, nvch, 1), 128); }
+            if b_len > 64 { enc_go(self.eng, &e, skip, C_LMHEAD, self.eng.sg_kernel("k_lmhead_argmax_sg8", "k_lmhead_argmax_sg8_p"), &la, (b_len.div_ceil(128), nvch, 1), 256); }
+            else { enc_go(self.eng, &e, skip, C_LMHEAD, self.eng.sg_kernel("k_lmhead_argmax_sg4", "k_lmhead_argmax_sg4_p"), &la, (1, nvch, 1), 128); }
             let aa = ArgmaxBatchArgs { part_off: da.am_part, nvch: nvch as u32, out_base: 0, pad: 0 };
             enc_go(self.eng, &e, skip, C_ARGMAX, "k_argmax_batch", &aa, (b_len, 1, 1), 128);
         }
@@ -6136,6 +6148,7 @@ impl<'a> Kv256kPool<'a> {
 
         if run_argmax {
             e.buf(&self.toks[tok_out_idx], 0, 6);
+            e.buf(&self.eng.telemetry, 0, 8);
             let nparts = 128u32;
             let am = ArgmaxArgs {
                 logits_off: da.b1_logits,
@@ -6725,7 +6738,7 @@ pub fn run_bench_256k(
             cb.waitUntilCompleted();
             p0 += t;
         }
-        let first_tok = argmax_256k(eng.logits()) as u32;
+        let first_tok = argmax_256k(&eng.logits()) as u32;
         let snap = eng.snapshot();
         eng.release_batch();
 
@@ -7792,7 +7805,7 @@ mod tests {
                     ("vec0", d.vec0, B_NVEC * cap * E),
                     ("b1_fout", d.b1_fout, E),
                     ("b1_logits", d.b1_logits, 201_024),
-                    ("b1_amax", d.b1_amax, 2 * 256),
+                    ("b1_amax", d.b1_amax, 5 * 256),
                 ];
                 assert_disjoint(d.end, &lm_b1);
 

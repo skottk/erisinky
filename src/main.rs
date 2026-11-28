@@ -832,7 +832,7 @@ fn check(o: &Opts) {
             if pf > 0 && pos + 1 == pf { eng.kv_quant_sim(0, pf, kb, vb); } else { eng.kv_quant_sim(pos, pos + 1, kb, vb); }
         }
         let lg: Vec<f32> = eng.logits().iter().map(|&x| softcap(x, eng.softcap)).collect();
-        for x in eng.logits() { bits_hash = (bits_hash ^ x.to_bits() as u64).wrapping_mul(0x100000001b3); }
+        for x in eng.logits().iter() { bits_hash = (bits_hash ^ x.to_bits() as u64).wrapping_mul(0x100000001b3); }
         if pos < first_ref { continue; }
         let r = &reflog[(pos - first_ref) * nv..(pos - first_ref + 1) * nv];
         let am = |v: &[f32]| v.iter().enumerate().fold((0, f32::MIN), |b, (i, &x)| if x > b.1 { (i, x) } else { b }).0;
@@ -1154,7 +1154,7 @@ fn main() {
             let mut p0 = 0;
             while p0 < n { let t = (n - p0).min(eng.chunk); let cb = eng.gpu.cmd(); eng.encode_prefill(&cb, p0, t, p0 + t == n, false); cb.commit(); cb.waitUntilCompleted(); p0 += t; }
             let am = |v: &[f32]| v.iter().enumerate().fold((0, f32::MIN), |b, (i, &x)| if x > b.1 { (i, x) } else { b }).0;
-            let first = am(eng.logits()) as u32;
+            let first = am(&eng.logits()) as u32;
             let snap = eng.snapshot();
             let run = |toks: Option<&[u32]>| -> (Vec<u32>, Vec<Vec<f32>>, f64) {
                 eng.restore(&snap);
@@ -2169,7 +2169,7 @@ fn run_fast_read_probe(o: &Opts) {
     let mut ref_toks: Vec<u32> = Vec::with_capacity(220);
     let mut ref_probs: Vec<(u32, Vec<(u32, f32)>)> = Vec::with_capacity(n_eval);
     let mut tok = {
-        let (top1, probs) = logits_to_filtered_probs(eng.logits(), cap, 64, 0.95);
+        let (top1, probs) = logits_to_filtered_probs(&eng.logits(), cap, 64, 0.95);
         ref_probs.push((top1, probs));
         top1
     };
@@ -2181,7 +2181,7 @@ fn run_fast_read_probe(o: &Opts) {
         eng.encode_step(&cb, pos, true, true);
         cb.commit();
         cb.waitUntilCompleted();
-        let (top1, probs) = logits_to_filtered_probs(eng.logits(), cap, 64, 0.95);
+        let (top1, probs) = logits_to_filtered_probs(&eng.logits(), cap, 64, 0.95);
         if step + 1 < n_eval {
             ref_probs.push((top1, probs));
         }
@@ -2233,8 +2233,8 @@ fn run_fast_read_probe(o: &Opts) {
         let mut top1_ok = 0usize;
         let mut ovlp_sum = 0.0f64;
         {
-            let (t1, pr) = logits_to_filtered_probs(eng.logits(), cap, 64, 0.95);
-            let (kl, ov) = kl_and_overlap(&ref_probs[0].1, &pr, eng.logits(), cap);
+            let (t1, pr) = logits_to_filtered_probs(&eng.logits(), cap, 64, 0.95);
+            let (kl, ov) = kl_and_overlap(&ref_probs[0].1, &pr, &eng.logits(), cap);
             kl_sum += kl; ovlp_sum += ov;
             if t1 == ref_probs[0].0 { top1_ok += 1; }
         }
@@ -2245,8 +2245,8 @@ fn run_fast_read_probe(o: &Opts) {
             eng.encode_step(&cb, pos, true, false);
             cb.commit();
             cb.waitUntilCompleted();
-            let (t1, pr) = logits_to_filtered_probs(eng.logits(), cap, 64, 0.95);
-            let (kl, ov) = kl_and_overlap(&ref_probs[step + 1].1, &pr, eng.logits(), cap);
+            let (t1, pr) = logits_to_filtered_probs(&eng.logits(), cap, 64, 0.95);
+            let (kl, ov) = kl_and_overlap(&ref_probs[step + 1].1, &pr, &eng.logits(), cap);
             kl_sum += kl; ovlp_sum += ov;
             if t1 == ref_probs[step + 1].0 { top1_ok += 1; }
         }
@@ -2280,7 +2280,7 @@ fn run_fast_read_probe(o: &Opts) {
         if seam > 0 { let _ = prefill_range(fast_end, doc_len, 3, false); }
         let _ = prefill_range(doc_len, total_prompt, 3, true);
         let mut gtoks = Vec::with_capacity(220);
-        let (mut t, _) = logits_to_filtered_probs(eng.logits(), cap, 64, 0.95);
+        let (mut t, _) = logits_to_filtered_probs(&eng.logits(), cap, 64, 0.95);
         gtoks.push(t);
         for step in 0..219 {
             if t == tk.eos { break; }
@@ -2290,7 +2290,7 @@ fn run_fast_read_probe(o: &Opts) {
             eng.encode_step(&cb, pos, true, true);
             cb.commit();
             cb.waitUntilCompleted();
-            let (nt, _) = logits_to_filtered_probs(eng.logits(), cap, 64, 0.95);
+            let (nt, _) = logits_to_filtered_probs(&eng.logits(), cap, 64, 0.95);
             t = nt;
             gtoks.push(t);
         }
@@ -2330,8 +2330,8 @@ fn run_fast_read_probe(o: &Opts) {
             cb.waitUntilCompleted();
             let ms = (cb.GPUEndTime() - cb.GPUStartTime()) * 1e3;
             ms_acc[idx] += ms;
-            let (t1, pr) = logits_to_filtered_probs(eng.logits(), cap, 64, 0.95);
-            let (kl, ov) = kl_and_overlap(ref_p, &pr, eng.logits(), cap);
+            let (t1, pr) = logits_to_filtered_probs(&eng.logits(), cap, 64, 0.95);
+            let (kl, ov) = kl_and_overlap(ref_p, &pr, &eng.logits(), cap);
             kl_acc[idx] += kl;
             ov_acc[idx] += ov;
             if t1 == ref_t1 { t1_acc[idx] += 1; }
