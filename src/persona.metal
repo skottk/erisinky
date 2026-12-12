@@ -260,13 +260,18 @@ kernel void k_plora_moe_a_dec(
 ) {
     threadgroup float xs[2304];
     if (k >= TOPK) return;
-    const uint e = (uint) A[a.sel_off + k];
+    const int ei = (int) A[a.sel_off + k];
+    device float * dst = A + a.tmp_off + (ulong) k * 16u;
+    if (ei < 0 || ei >= NEXP) {
+        if (tid < 16u) dst[tid] = 0.0f;
+        return;
+    }
+    const uint e = (uint) ei;
     const float wk = (a.mul_weight != 0u) ? A[a.sel_off + TOPK + k] : 1.0f;
     device const float * x = A + a.x_off + (ulong) k * a.x_stride;
     for (uint i = tid; i < a.in_dim; i += 256u) xs[i] = x[i];
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
-    device float * dst = A + a.tmp_off + (ulong) k * 16u;
     const bool use0 = (a.scale0 != 0.0f) && (a.r0 > 0u) && (a.a0_off != 0xFFFFFFFFu);
     const bool use1 = (a.scale1 != 0.0f) && (a.r1 > 0u) && (a.a1_off != 0xFFFFFFFFu);
 
@@ -319,6 +324,7 @@ kernel void k_moe_gu_lora(
 ) {
     const uint k = tgp.y;
     const int e = (int) A[a.sel_off + k];
+    if (e < 0 || e >= NEXP) return;
     const uint i = tgp.x * GU_NSG + sg;
     const ulong base = (ulong(a.gu_hi) << 32 | a.gu_lo) + (ulong) e * a.gu_expert_bytes;
     device const uchar * wp[2] = { W + base + (ulong) i * a.gu_row_bytes, W + base + (ulong) (FF + i) * a.gu_row_bytes };
@@ -372,10 +378,11 @@ kernel void k_moe_down_lora(
     float acc[DN_NR] = {0, 0};
     for (int s = 0; s < 9; s++) {
         const int f = lane + 32 * s, k = f / 36, b = f % 36;
+        const int e = (int) A[a.sel_off + k];
+        if (e < 0 || e >= NEXP) continue;
         device const float4 * x4 = (device const float4 *) (A + a.act_off + k * FF + b * 32);
         float4 xv[8];
         for (int i = 0; i < 8; i++) xv[i] = x4[i];
-        const int e = (int) A[a.sel_off + k];
         down_rows<DN_NR>(W + base + (ulong) e * a.dn_expert_bytes, row0, a.dn_row_bytes, a.dn_type, b, xv, A[a.sel_off + TOPK + k], acc);
     }
     for (int rr = 0; rr < DN_NR; rr++) {
@@ -384,7 +391,9 @@ kernel void k_moe_down_lora(
             const uint row = row0 + rr;
             if ((la.flags & 3u) != 0u) {
                 for (uint k = 0; k < TOPK; k++) {
-                    const uint ek = (uint) A[a.sel_off + k];
+                    const int eki = (int) A[a.sel_off + k];
+                    if (eki < 0 || eki >= NEXP) continue;
+                    const uint ek = (uint) eki;
                     if ((la.flags & 1u) != 0u) {
                         device const half * bd = (device const half *) (AD0 + la.b0_off + (ulong) ek * la.b0_exp_bytes) + (ulong) row * la.r0;
                         device const float * t0 = A + la.tmp_off + (ulong) k * 16u;

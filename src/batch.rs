@@ -11,6 +11,7 @@ use crate::metal::*;
 use objc2_metal::{MTLBuffer, MTLCommandBuffer, MTLDevice};
 use std::cell::Cell;
 use std::collections::VecDeque;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 pub const KV_BLK: usize = 32;
@@ -323,18 +324,45 @@ impl PagedKvPool {
 
     /// Ensure at least `need_swa` and `need_full` free pages exist within `max_kv_bytes`. GPU MUST be idle if growth occurs.
     pub fn ensure_free(&mut self, gpu: &Gpu, need_swa: usize, need_full: usize, max_kv_bytes: usize) {
+        self.try_ensure_free(gpu, need_swa, need_full, max_kv_bytes)
+            .unwrap_or_else(|e| panic!("{e}"));
+    }
+
+    /// Fallible variant of [`PagedKvPool::ensure_free`]: returns `Err` instead of panicking on
+    /// memory cap or Metal `maxBufferLength` limits. GPU MUST be idle if growth occurs.
+    pub fn try_ensure_free(
+        &mut self,
+        gpu: &Gpu,
+        need_swa: usize,
+        need_full: usize,
+        max_kv_bytes: usize,
+    ) -> Result<(), String> {
         let max_buf = gpu.dev.maxBufferLength() as usize;
         let spb = Self::slot_page_bytes(self.kvb);
         if self.swa_free.len() < need_swa {
             let pb = N_SWA * spb;
             let min_add = need_swa - self.swa_free.len();
             let max_add_mem = max_kv_bytes.saturating_sub(self.bytes()) / pb;
-            assert!(min_add <= max_add_mem,
+            if min_add > max_add_mem {
+                return Err(format!(
                     "SWA KV pool growth (+{min_add} pages = +{:.2} GiB) exceeds memory cap ({:.2} GiB KV budget); reduce -b/-n, use --kv8, or raise --max-mem",
-                    min_add as f64 * pb as f64 / (1u64 << 30) as f64, max_kv_bytes as f64 / (1u64 << 30) as f64);
-            let add = min_add.max(self.swa_cap / 4).max(32).min(max_add_mem);
+                    min_add as f64 * pb as f64 / (1u64 << 30) as f64,
+                    max_kv_bytes as f64 / (1u64 << 30) as f64
+                ));
+            }
+            let max_add_buf = (max_buf / pb).saturating_sub(self.swa_cap);
+            if min_add > max_add_buf {
+                return Err(format!(
+                    "SWA KV pool growth ({:.2} GiB) exceeds maxBufferLength",
+                    (self.swa_cap + min_add) as f64 * pb as f64 / (1u64 << 30) as f64
+                ));
+            }
+            let add = min_add
+                .max(self.swa_cap / 4)
+                .max(32)
+                .min(max_add_mem)
+                .min(max_add_buf);
             let new_cap = self.swa_cap + add;
-            assert!(new_cap * pb <= max_buf, "SWA KV pool growth ({:.2} GiB) exceeds maxBufferLength", new_cap as f64 * pb as f64 / (1u64 << 30) as f64);
             let nb = gpu.buffer(new_cap * pb);
             for s in 0..N_SWA {
                 unsafe {
@@ -345,7 +373,9 @@ impl PagedKvPool {
                     );
                 }
             }
-            for p in (self.swa_cap as u32..new_cap as u32).rev() { self.swa_free.push(p); }
+            for p in (self.swa_cap as u32..new_cap as u32).rev() {
+                self.swa_free.push(p);
+            }
             self.swa = nb;
             self.swa_cap = new_cap;
         }
@@ -353,12 +383,26 @@ impl PagedKvPool {
             let pb = N_FULL * spb;
             let min_add = need_full - self.full_free.len();
             let max_add_mem = max_kv_bytes.saturating_sub(self.bytes()) / pb;
-            assert!(min_add <= max_add_mem,
+            if min_add > max_add_mem {
+                return Err(format!(
                     "Full KV pool growth (+{min_add} pages = +{:.2} GiB) exceeds memory cap ({:.2} GiB KV budget); reduce -b/-n, use --kv8, or raise --max-mem",
-                    min_add as f64 * pb as f64 / (1u64 << 30) as f64, max_kv_bytes as f64 / (1u64 << 30) as f64);
-            let add = min_add.max(self.full_cap / 4).max(32).min(max_add_mem);
+                    min_add as f64 * pb as f64 / (1u64 << 30) as f64,
+                    max_kv_bytes as f64 / (1u64 << 30) as f64
+                ));
+            }
+            let max_add_buf = (max_buf / pb).saturating_sub(self.full_cap);
+            if min_add > max_add_buf {
+                return Err(format!(
+                    "Full KV pool growth ({:.2} GiB) exceeds maxBufferLength",
+                    (self.full_cap + min_add) as f64 * pb as f64 / (1u64 << 30) as f64
+                ));
+            }
+            let add = min_add
+                .max(self.full_cap / 4)
+                .max(32)
+                .min(max_add_mem)
+                .min(max_add_buf);
             let new_cap = self.full_cap + add;
-            assert!(new_cap * pb <= max_buf, "Full KV pool growth ({:.2} GiB) exceeds maxBufferLength", new_cap as f64 * pb as f64 / (1u64 << 30) as f64);
             let nb = gpu.buffer(new_cap * pb);
             for s in 0..N_FULL {
                 unsafe {
@@ -369,10 +413,13 @@ impl PagedKvPool {
                     );
                 }
             }
-            for p in (self.full_cap as u32..new_cap as u32).rev() { self.full_free.push(p); }
+            for p in (self.full_cap as u32..new_cap as u32).rev() {
+                self.full_free.push(p);
+            }
             self.full = nb;
             self.full_cap = new_cap;
         }
+        Ok(())
     }
 
     pub fn alloc_swa(&mut self) -> u32 { self.swa_free.pop().expect("SWA page pool exhausted") }
@@ -482,19 +529,85 @@ pub struct BatchEngine<'a> {
 }
 
 impl<'a> BatchEngine<'a> {
+    /// Pure memory-budget calculation used by [`BatchEngine::safe_mem_limit`].
+    /// Leaves at least 10 GiB of unified-memory headroom below `rec_bytes` by default (without an
+    /// artificial 10 GiB ceiling), and clamps explicit `requested_gb` to `rec_bytes - weights_bytes - 6 GiB`.
+    pub fn compute_safe_mem_limit(
+        rec_bytes: usize,
+        weights_bytes: usize,
+        requested_gb: Option<f64>,
+    ) -> usize {
+        let hard_ceil = rec_bytes
+            .saturating_sub(weights_bytes.saturating_add(6usize << 30))
+            .max(512usize << 20);
+        let default_cap = rec_bytes
+            .saturating_sub(weights_bytes.saturating_add(10usize << 30))
+            .max(512usize << 20);
+        match requested_gb {
+            Some(gb) => ((gb.max(0.5) * (1u64 << 30) as f64) as usize).min(hard_ceil),
+            None => default_cap,
+        }
+    }
+
     /// Compute a safe hard memory cap for BatchEngine working GPU memory (KV + CS + Act + Meta).
     /// Always leaves generous unified-memory headroom below Metal's recommendedMaxWorkingSetSize so macOS can NEVER OOM.
     pub fn safe_mem_limit(eng: &Engine, requested_gb: Option<f64>) -> usize {
         let rec = eng.gpu.dev.recommendedMaxWorkingSetSize() as usize;
         let weights = eng.g.file_len as usize + eng.pb.length();
-        // Absolute hard ceiling: leave at least 6 GiB below recommendedMaxWorkingSetSize
-        let hard_ceil = rec.saturating_sub(weights + (6usize << 30)).max(512usize << 20);
-        // Safe default: leave at least 10 GiB below recommendedMaxWorkingSetSize, capped at 10 GiB
-        let default_cap = rec.saturating_sub(weights + (10usize << 30)).min(10usize << 30).max(512usize << 20);
-        match requested_gb {
-            Some(gb) => ((gb.max(0.5) * (1u64 << 30) as f64) as usize).min(hard_ceil),
-            None => default_cap,
+        let eff_req = requested_gb.or_else(|| {
+            std::env::var("INKY_MAX_KV_MEM_GB")
+                .ok()
+                .and_then(|s| s.trim().parse::<f64>().ok())
+                .filter(|&v| v > 0.0)
+        });
+        Self::compute_safe_mem_limit(rec, weights, eff_req)
+    }
+
+    /// Compute the maximum safe concurrent batch size (`0..=16`) whose worst-case SWA/Full KV,
+    /// CS, and activation footprint fits inside `max_mem_bytes` and Metal `max_buf_bytes`.
+    /// Returns `0` if even a single stream cannot safely fit (signaling sequential fallback).
+    pub fn max_safe_batch_size(
+        prompt_lens: &[usize],
+        max_new: usize,
+        kvb: usize,
+        requested_max_batch: usize,
+        max_mem_bytes: usize,
+        max_buf_bytes: usize,
+    ) -> usize {
+        if prompt_lens.is_empty() || requested_max_batch == 0 || max_mem_bytes == 0 || max_buf_bytes == 0 {
+            return 0;
         }
+        let mut sorted = prompt_lens.to_vec();
+        sorted.sort_unstable_by(|a, b| b.cmp(a));
+        let upper = requested_max_batch.clamp(1, 16).min(sorted.len());
+        let usable_mem = (max_mem_bytes / 10).saturating_mul(9);
+
+        for b in (1..=upper).rev() {
+            let full_pages: usize = sorted[..b]
+                .iter()
+                .map(|&l| (l + max_new + 64).div_ceil(KV_BLK))
+                .sum();
+            let swa_pages: usize = sorted[..b]
+                .iter()
+                .map(|&l| (l + max_new + 64).div_ceil(KV_BLK).min(SWA_RING_BLKS))
+                .sum();
+            let swa_bytes = swa_pages.saturating_mul(PagedKvPool::swa_page_bytes(kvb));
+            let full_bytes = full_pages.saturating_mul(PagedKvPool::full_page_bytes(kvb));
+            let cs_bytes = b.saturating_mul(CS_SEQ_ELEMS * 4);
+            let act_meta_overhead = (DecodeArena::new(b, 200_000, true, false).end as usize * 4)
+                .saturating_add(64usize << 20);
+            if swa_bytes <= max_buf_bytes
+                && full_bytes <= max_buf_bytes
+                && swa_bytes
+                    .saturating_add(full_bytes)
+                    .saturating_add(cs_bytes)
+                    .saturating_add(act_meta_overhead)
+                    <= usable_mem
+            {
+                return b;
+            }
+        }
+        0
     }
 
     pub fn try_new(
@@ -554,20 +667,42 @@ impl<'a> BatchEngine<'a> {
     }
 
     pub(crate) fn ensure_arena(&mut self, cap: usize, need_slice: bool, need_packed: bool) {
+        self.try_ensure_arena(cap, need_slice, need_packed)
+            .unwrap_or_else(|e| panic!("{e}"));
+    }
+
+    pub(crate) fn try_ensure_arena(
+        &mut self,
+        cap: usize,
+        need_slice: bool,
+        need_packed: bool,
+    ) -> Result<(), String> {
         let need_grow = cap > self.da.cap
             || (need_slice && self.da.slice_buf == 0)
             || (need_packed && self.da.wo_y == 0);
-        if !need_grow { return; }
+        if !need_grow {
+            return Ok(());
+        }
         let new_cap = cap.max(self.da.cap);
-        let da = DecodeArena::new(new_cap, self.eng.n_vocab, need_slice || self.da.slice_buf != 0, need_packed || self.da.wo_y != 0);
+        let da = DecodeArena::new(
+            new_cap,
+            self.eng.n_vocab,
+            need_slice || self.da.slice_buf != 0,
+            need_packed || self.da.wo_y != 0,
+        );
         let new_bytes = da.end as usize * 4;
         let other = self.kv_bytes() + self.cs_bytes() + self.meta_bytes();
-        assert!(other + new_bytes <= self.max_mem_bytes,
+        if other + new_bytes > self.max_mem_bytes {
+            return Err(format!(
                 "activation arena ({:.2} GiB) + other ({:.2} GiB) exceeds memory cap ({:.2} GiB)",
-                new_bytes as f64 / (1u64 << 30) as f64, other as f64 / (1u64 << 30) as f64,
-                self.max_mem_bytes as f64 / (1u64 << 30) as f64);
+                new_bytes as f64 / (1u64 << 30) as f64,
+                other as f64 / (1u64 << 30) as f64,
+                self.max_mem_bytes as f64 / (1u64 << 30) as f64
+            ));
+        }
         self.act = self.eng.gpu.buffer(new_bytes);
         self.da = da;
+        Ok(())
     }
 
     /// Shrink activation arena back down to decode size (drops temporary packed-prefill buffer immediately).
@@ -664,6 +799,120 @@ impl<'a> BatchEngine<'a> {
             prefix_len: p_len, pre_swa, pre_swa_n, pre_swa_p0, pre_swa_cap, pre_full, pre_full_cap, pre_cs, first_tok, first_logits,
         });
         (first_tok, t0.elapsed())
+    }
+
+    /// Prefill a shared prefix ONCE, populating `self.prefix` for shared-prefix cascade decode
+    /// AND returning an in-RAM [`crate::engine::EngineCheckpoint`] at `prefix_toks.len()` before
+    /// shrinking the temporary engine KV cache so per-worker divergent suffixes can prefill cleanly.
+    pub fn set_prefix_and_checkpoint(
+        &mut self,
+        prefix_toks: &[u32],
+    ) -> Result<(crate::engine::EngineCheckpoint, Duration), String> {
+        if prefix_toks.is_empty() || prefix_toks.len() >= self.max_ctx {
+            return Err(format!(
+                "invalid shared prefix length {} for max_ctx {}",
+                prefix_toks.len(),
+                self.max_ctx
+            ));
+        }
+        let p_len = prefix_toks.len();
+        let pre_swa_n = p_len.min(EXT);
+        let pre_swa_p0 = p_len - pre_swa_n;
+        let pre_swa_cap = (pre_swa_n + 64).div_ceil(64) * 64;
+        let pre_full_cap = (p_len + 64).div_ceil(64) * 64;
+        let pre_swa_bytes = N_SWA * 2 * NKV * pre_swa_cap * HD * self.eng.kvb;
+        let pre_full_bytes = N_FULL * 2 * NKV * pre_full_cap * HD * self.eng.kvb;
+        let pre_cs_bytes = CS_SEQ_ELEMS * 4;
+        let non_pre = self.pool.bytes() + self.cs_bytes() + self.act_bytes() + self.meta_bytes();
+        if non_pre + pre_swa_bytes + pre_full_bytes + pre_cs_bytes > self.max_mem_bytes {
+            return Err("shared prefix exceeds batch memory cap".into());
+        }
+
+        self.prefix = None;
+        let t0 = Instant::now();
+        self.eng.reset();
+        self.eng.reserve(p_len + 1, false);
+        self.eng.ensure_batch(p_len.min(self.eng.chunk));
+        self.eng.set_tokens(0, prefix_toks);
+        let mut p0 = 0;
+        let mut last = None;
+        while p0 < p_len {
+            let t = (p_len - p0).min(self.eng.chunk);
+            let cb = self.eng.gpu.cmd();
+            self.eng.encode_prefill(&cb, p0, t, p0 + t == p_len, true);
+            cb.commit();
+            last = Some(cb);
+            p0 += t;
+        }
+        last.unwrap().waitUntilCompleted();
+        let first_tok = self.eng.token_at(p_len);
+        let first_logits = self.eng.logits().to_vec();
+        let ckpt = self.eng.checkpoint(p_len)?;
+
+        let pre_swa = self.eng.gpu.buffer(pre_swa_bytes);
+        let pre_full = self.eng.gpu.buffer(pre_full_bytes);
+        let pre_cs = self.eng.gpu.buffer(pre_cs_bytes);
+        // SAFETY: `self.eng.cs` and `pre_cs` are valid shared Metal buffers of `pre_cs_bytes` bytes.
+        unsafe {
+            std::ptr::copy_nonoverlapping(
+                self.eng.cs.contents().as_ptr() as *const u8,
+                pre_cs.contents().as_ptr() as *mut u8,
+                pre_cs_bytes,
+            );
+        }
+
+        let cb = self.eng.gpu.cmd();
+        let e = Enc::new(&cb);
+        e.pso(&self.eng.gpu.pso("k_copy_prefix_kv"));
+        let a_swa = CopyPreKvArgs {
+            pre_n: pre_swa_n as u32,
+            pre_p0: pre_swa_p0 as u32,
+            pre_cap: pre_swa_cap as u32,
+            src_cap: self.eng.swa_cap.get() as u32,
+            is_swa: 1,
+            pad0: 0,
+            pad1: 0,
+            pad2: 0,
+        };
+        e.buf(&self.eng.kv_swa.borrow(), 0, 3);
+        e.buf(&pre_swa, 0, 8);
+        e.bytes(&a_swa, 5);
+        e.dispatch((pre_swa_cap, NKV, N_SWA), 32);
+        e.barrier();
+        let a_full = CopyPreKvArgs {
+            pre_n: p_len as u32,
+            pre_p0: 0,
+            pre_cap: pre_full_cap as u32,
+            src_cap: self.eng.full_cap.get() as u32,
+            is_swa: 0,
+            pad0: 0,
+            pad1: 0,
+            pad2: 0,
+        };
+        e.buf(&self.eng.kv_full.borrow(), 0, 3);
+        e.buf(&pre_full, 0, 8);
+        e.bytes(&a_full, 5);
+        e.dispatch((pre_full_cap, NKV, N_FULL), 32);
+        e.end();
+        cb.commit();
+        cb.waitUntilCompleted();
+
+        self.eng.release_batch();
+        self.eng.shrink_kv();
+
+        self.prefix = Some(PrefixCache {
+            prefix_len: p_len,
+            pre_swa,
+            pre_swa_n,
+            pre_swa_p0,
+            pre_swa_cap,
+            pre_full,
+            pre_full_cap,
+            pre_cs,
+            first_tok,
+            first_logits,
+        });
+        Ok((ckpt, t0.elapsed()))
     }
 
     /// Broadcast prefix conv state (AoS -> slot-major SoA ring at prefix_len % 3) to a list of sequence slots on the GPU.
@@ -1219,14 +1468,47 @@ impl<'a> BatchEngine<'a> {
     /// Prefill a batch of independent prompts packed together into the paged KV cache & CS pool at full tensor-core speed!
     /// Returns initialized `SeqSlot`s (each with its first predicted token already computed in `slot.next_tok`).
     pub fn prefill_packed(&mut self, prompts: &[(usize, &[u32], usize)], sample: Option<SampleCfg>) -> (Vec<SeqSlot>, usize, Duration) {
-        assert!(self.prefix.is_none(), "prefill_packed is for independent prompts (no shared prefix)");
+        self.try_prefill_packed(prompts, sample)
+            .unwrap_or_else(|e| panic!("{e}"))
+    }
+
+    /// Fallible variant of [`BatchEngine::prefill_packed`]. Frees any allocated pages and CS
+    /// slots cleanly before returning `Err`.
+    pub fn try_prefill_packed(
+        &mut self,
+        prompts: &[(usize, &[u32], usize)],
+        sample: Option<SampleCfg>,
+    ) -> Result<(Vec<SeqSlot>, usize, Duration), String> {
+        self.try_prefill_packed_with_progress(prompts, sample, None, None)
+    }
+
+    pub fn try_prefill_packed_with_progress(
+        &mut self,
+        prompts: &[(usize, &[u32], usize)],
+        sample: Option<SampleCfg>,
+        cancel: Option<&AtomicBool>,
+        progress_prefill: Option<&AtomicUsize>,
+    ) -> Result<(Vec<SeqSlot>, usize, Duration), String> {
+        if self.prefix.is_some() {
+            return Err("prefill_packed is for independent prompts (no shared prefix)".into());
+        }
         let t0 = Instant::now();
         let total_toks: usize = prompts.iter().map(|p| p.1.len()).sum();
         let mut slots: Vec<SeqSlot> = Vec::with_capacity(prompts.len());
         let mut cs_ids = Vec::with_capacity(prompts.len());
         let (mut total_need_swa, mut total_need_full) = (0usize, 0usize);
         for &(id, toks, max_new) in prompts {
-            assert!(!toks.is_empty() && toks.len() < self.max_ctx);
+            if toks.is_empty() || toks.len() >= self.max_ctx {
+                for s in &mut slots {
+                    s.free_pages(&mut self.pool);
+                    self.free_cs(s.cs_slot);
+                }
+                return Err(format!(
+                    "prefill_packed prompt id={id} length {} invalid for max_ctx {}",
+                    toks.len(),
+                    self.max_ctx
+                ));
+            }
             let cs_slot = self.alloc_cs();
             cs_ids.push(cs_slot);
             let pf = toks.len().div_ceil(KV_BLK);
@@ -1234,29 +1516,66 @@ impl<'a> BatchEngine<'a> {
             total_need_swa += pf.min(SWA_RING_BLKS);
             let in_thinking = scan_in_thinking(toks, self.eng.think_steer_cfg.get());
             slots.push(SeqSlot {
-                id, cs_slot, pos: 0, suf: 0, swa_pages: Vec::new(), full_pages: Vec::new(),
-                generated: Vec::new(), max_new, next_tok: 0, in_thinking, done: false,
+                id,
+                cs_slot,
+                pos: 0,
+                suf: 0,
+                swa_pages: Vec::new(),
+                full_pages: Vec::new(),
+                generated: Vec::new(),
+                max_new,
+                next_tok: 0,
+                in_thinking,
+                done: false,
             });
         }
         self.zero_cs(&cs_ids);
 
         // Ensure KV pool pages for all admitted prompts upfront so memory budget for packed chunk is exact
         let kv_bud = self.kv_budget();
-        self.pool.ensure_free(&self.eng.gpu, total_need_swa, total_need_full, kv_bud);
+        if let Err(e) = self
+            .pool
+            .try_ensure_free(&self.eng.gpu, total_need_swa, total_need_full, kv_bud)
+        {
+            for mut s in slots {
+                s.free_pages(&mut self.pool);
+                self.free_cs(s.cs_slot);
+            }
+            return Err(e);
+        }
 
         // Long prompts (> EXT = 1024 tokens) would wrap the 33-page SWA ring if prefilled in-place in a single chunk;
         // prefill them individually via Engine::encode_prefill (linear SWA scratch, ~2200 tok/s) and copy into paged KV!
         let need_slice = sample.is_some_and(|s| !s.greedy());
+        let non_act = self.kv_bytes() + self.cs_bytes() + self.meta_bytes();
+        let act_budget = self.max_mem_bytes.saturating_sub(non_act);
         let mut short_indices: Vec<usize> = Vec::with_capacity(prompts.len());
         for (i, &(_, toks, _)) in prompts.iter().enumerate() {
-            if toks.len() > EXT {
-                self.prefill_long_into_slot(&mut slots[i], toks, sample);
+            if cancel.is_some_and(|c| c.load(Ordering::Acquire)) {
+                for mut s in slots {
+                    s.free_pages(&mut self.pool);
+                    self.free_cs(s.cs_slot);
+                }
+                return Err("generation cancelled".into());
+            }
+            let packed_bytes =
+                DecodeArena::new(toks.len(), self.eng.n_vocab, need_slice, true).end as usize * 4;
+            if toks.len() > EXT || packed_bytes > act_budget {
+                if let Err(e) =
+                    self.prefill_long_into_slot(&mut slots[i], toks, sample, cancel, progress_prefill)
+                {
+                    for mut s in slots {
+                        s.free_pages(&mut self.pool);
+                        self.free_cs(s.cs_slot);
+                    }
+                    return Err(e);
+                }
             } else {
                 short_indices.push(i);
             }
         }
 
-        // Pack all short prompts (each <= 1024 tokens, p0 = 0 -> zero SWA ring wrap conflict!) into chunks <= chunk_lim
+        // Pack all remaining short prompts (each <= 1024 tokens, p0 = 0 -> zero SWA ring wrap conflict!) into chunks <= chunk_lim
         if !short_indices.is_empty() {
             let short_toks: usize = short_indices.iter().map(|&i| prompts[i].1.len()).sum();
             let non_act = self.kv_bytes() + self.cs_bytes() + self.meta_bytes();
@@ -1264,7 +1583,9 @@ impl<'a> BatchEngine<'a> {
             let mut chunk_lim = self.eng.chunk.min(short_toks.max(64));
             while chunk_lim > 64 {
                 let da = DecodeArena::new(chunk_lim, self.eng.n_vocab, need_slice, true);
-                if da.end as usize * 4 <= act_budget { break; }
+                if da.end as usize * 4 <= act_budget {
+                    break;
+                }
                 chunk_lim /= 2;
             }
 
@@ -1275,21 +1596,48 @@ impl<'a> BatchEngine<'a> {
                 while k < short_indices.len() {
                     let si = short_indices[k];
                     let p = prompts[si].1;
-                    if t_sum > 0 && t_sum + p.len() > chunk_lim { break; }
+                    if t_sum > 0 && t_sum + p.len() > chunk_lim {
+                        break;
+                    }
                     items.push((si, 0, p, true));
                     t_sum += p.len();
                     k += 1;
                 }
-                self.run_packed_chunk(&mut slots, &items, t_sum, sample, need_slice);
+                if cancel.is_some_and(|c| c.load(Ordering::Acquire)) {
+                    for mut s in slots {
+                        s.free_pages(&mut self.pool);
+                        self.free_cs(s.cs_slot);
+                    }
+                    return Err("generation cancelled".into());
+                }
+                if let Err(e) =
+                    self.try_run_packed_chunk(&mut slots, &items, t_sum, sample, need_slice)
+                {
+                    for mut s in slots {
+                        s.free_pages(&mut self.pool);
+                        self.free_cs(s.cs_slot);
+                    }
+                    return Err(e);
+                }
+                if let Some(pf) = progress_prefill {
+                    pf.fetch_add(t_sum, Ordering::Relaxed);
+                }
             }
         }
         // Immediately shrink activation arena back down to decode size!
         self.shrink_arena(self.max_batch, need_slice);
-        (slots, total_toks, t0.elapsed())
+        Ok((slots, total_toks, t0.elapsed()))
     }
 
     /// Prefill a single prompt > EXT tokens via Engine::encode_prefill and scatter its KV & CS into `slot`'s pages.
-    fn prefill_long_into_slot(&mut self, slot: &mut SeqSlot, toks: &[u32], sample: Option<SampleCfg>) {
+    fn prefill_long_into_slot(
+        &mut self,
+        slot: &mut SeqSlot,
+        toks: &[u32],
+        sample: Option<SampleCfg>,
+        cancel: Option<&AtomicBool>,
+        progress_prefill: Option<&AtomicUsize>,
+    ) -> Result<(), String> {
         let p_len = toks.len();
         for p in (0..p_len).step_by(KV_BLK) { slot.ensure_pages_for(&mut self.pool, p); }
         slot.ensure_pages_for(&mut self.pool, p_len - 1);
@@ -1299,20 +1647,27 @@ impl<'a> BatchEngine<'a> {
         self.eng.ensure_batch(p_len.min(self.eng.chunk));
         self.eng.set_tokens(0, toks);
         let mut p0 = 0;
-        let mut last = None;
         while p0 < p_len {
+            if cancel.is_some_and(|c| c.load(Ordering::Acquire)) {
+                return Err("generation cancelled".into());
+            }
             let t = (p_len - p0).min(self.eng.chunk);
             let cb = self.eng.gpu.cmd();
             self.eng.encode_prefill(&cb, p0, t, p0 + t == p_len, true);
             cb.commit();
-            last = Some(cb);
+            cb.waitUntilCompleted();
+            if cb.status() == objc2_metal::MTLCommandBufferStatus::Error {
+                return Err("Metal GPU command buffer error during batch prefill".into());
+            }
+            if let Some(pf) = progress_prefill {
+                pf.fetch_add(t, Ordering::Relaxed);
+            }
             p0 += t;
         }
-        last.unwrap().waitUntilCompleted();
         let next_tok = match sample {
             Some(sc) if !sc.greedy() => {
                 let mut smp = crate::sampler::Sampler::new(sc.temp, sc.top_k, sc.top_p, self.eng.softcap, sc.seed.wrapping_add(slot.id as u64 * 0x9E37_79B9_7F4A_7C15));
-                smp.sample(&self.eng.logits())
+                smp.try_sample(&self.eng.logits()).map_err(|e| e.to_string())?
             }
             _ => self.eng.token_at(p_len),
         };
@@ -1370,12 +1725,13 @@ impl<'a> BatchEngine<'a> {
         slot.pos = p_len;
         slot.suf = p_len;
         slot.next_tok = next_tok;
+        Ok(())
     }
 
-    fn run_packed_chunk(
+    fn try_run_packed_chunk(
         &mut self, slots: &mut [SeqSlot], items: &[(usize, usize, &[u32], bool)],
         t_tot: usize, sample: Option<SampleCfg>, need_slice: bool,
-    ) {
+    ) -> Result<(), String> {
         let eng = self.eng;
         let nseq = items.len();
         // Ensure paged KV capacity for all tokens in this chunk
@@ -1386,14 +1742,14 @@ impl<'a> BatchEngine<'a> {
             need_swa += ns; need_full += nf;
         }
         let kv_bud = self.kv_budget();
-        self.pool.ensure_free(&eng.gpu, need_swa, need_full, kv_bud);
+        self.pool.try_ensure_free(&eng.gpu, need_swa, need_full, kv_bud)?;
         for &(si, p0, toks, _) in items {
             for p in (p0..p0 + toks.len()).step_by(KV_BLK) { slots[si].ensure_pages_for(&mut self.pool, p); }
             slots[si].ensure_pages_for(&mut self.pool, p0 + toks.len() - 1);
         }
 
         // Ensure activation arena is big enough for t_tot tokens (plus packed wo_y/ffn_y!)
-        self.ensure_arena(t_tot, need_slice, true);
+        self.try_ensure_arena(t_tot, need_slice, true)?;
 
         // Build packed token buffer & metadata buffer
         let tok_buf = eng.gpu.buffer(t_tot.max(16) * 4);
@@ -1594,6 +1950,7 @@ impl<'a> BatchEngine<'a> {
         for (i, &si) in finished_slots.iter().enumerate() {
             slots[si].next_tok = unsafe { *otp.add(i) as u32 };
         }
+        Ok(())
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1827,52 +2184,444 @@ impl<'a> BatchEngine<'a> {
         &mut self, prompts: &[Vec<u32>], max_new: usize,
         sample: Option<SampleCfg>, eos: u32, stop_on_eos: bool,
     ) -> (Vec<Vec<u32>>, BatchStats) {
-        assert!(!prompts.is_empty() && max_new >= 1);
-        self.prefix = None;
+        self.try_generate_independent(prompts, max_new, sample, eos, stop_on_eos, None)
+            .unwrap_or_else(|e| panic!("{e}"))
+    }
+
+    /// Fallible & cancellable variant of [`BatchEngine::generate_independent`]. Uses memory-aware
+    /// wave admission so concurrently admitted streams never overshoot `kv_budget()` or Metal
+    /// `maxBufferLength`, and cleans up all active KV pages / CS slots before returning `Err`.
+    pub fn try_generate_independent(
+        &mut self,
+        prompts: &[Vec<u32>],
+        max_new: usize,
+        sample: Option<SampleCfg>,
+        eos: u32,
+        stop_on_eos: bool,
+        cancel: Option<&AtomicBool>,
+    ) -> Result<(Vec<Vec<u32>>, BatchStats), String> {
+        self.try_generate_independent_with_progress(
+            prompts,
+            max_new,
+            sample,
+            eos,
+            stop_on_eos,
+            cancel,
+            None,
+            None,
+            None,
+        )
+    }
+
+    /// Compute the longest common token prefix across a slice of prompts.
+    pub fn common_prefix_len(prompts: &[Vec<u32>]) -> usize {
+        if prompts.len() < 2 {
+            return 0;
+        }
+        let mut lcp = prompts.iter().map(|p| p.len()).min().unwrap_or(0);
+        let first = &prompts[0];
+        for p in &prompts[1..] {
+            for j in 0..lcp {
+                if first[j] != p[j] {
+                    lcp = j;
+                    break;
+                }
+            }
+            if lcp == 0 {
+                break;
+            }
+        }
+        lcp
+    }
+
+    /// Prefill a single prompt's divergent suffix `[prefix_len..p_len)` on top of `prefix_ckpt`,
+    /// scattering only the private suffix KV into `slot`'s pages (`suf0 = 0..suffix_len`) so
+    /// `decode_layer` attends to `self.prefix` via the shared-prefix cascade!
+    fn prefill_suffix_from_checkpoint(
+        &mut self,
+        slot: &mut SeqSlot,
+        prefix_ckpt: &crate::engine::EngineCheckpoint,
+        prefix_len: usize,
+        suffix: &[u32],
+        sample: Option<SampleCfg>,
+    ) -> Result<(), String> {
+        let suf_len = suffix.len();
+        let p_len = prefix_len + suf_len;
+        if suf_len == 0 || p_len >= self.max_ctx {
+            return Err(format!(
+                "invalid suffix length {suf_len} for prefix_len={prefix_len}, max_ctx={}",
+                self.max_ctx
+            ));
+        }
+        for s in (0..suf_len).step_by(KV_BLK) {
+            slot.ensure_pages_for(&mut self.pool, s);
+        }
+        slot.ensure_pages_for(&mut self.pool, suf_len - 1);
+
+        self.eng.restore_checkpoint(prefix_ckpt)?;
+        self.eng.reserve(p_len + 1, false);
+        self.eng.ensure_batch(suf_len.min(self.eng.chunk));
+        self.eng.set_tokens(prefix_len, suffix);
+        let mut p0 = prefix_len;
+        let mut last = None;
+        while p0 < p_len {
+            let t = (p_len - p0).min(self.eng.chunk);
+            let cb = self.eng.gpu.cmd();
+            self.eng.encode_prefill(&cb, p0, t, p0 + t == p_len, true);
+            cb.commit();
+            last = Some(cb);
+            p0 += t;
+        }
+        last.unwrap().waitUntilCompleted();
+        let next_tok = match sample {
+            Some(sc) if !sc.greedy() => {
+                let mut smp = crate::sampler::Sampler::new(
+                    sc.temp,
+                    sc.top_k,
+                    sc.top_p,
+                    self.eng.softcap,
+                    sc.seed.wrapping_add(slot.id as u64 * 0x9E37_79B9_7F4A_7C15),
+                );
+                smp.sample(&self.eng.logits())
+            }
+            _ => self.eng.token_at(p_len),
+        };
+
+        let mp = self.meta[0].contents().as_ptr() as *mut u32;
+        let swa_off = 0usize;
+        let full_off = SWA_RING_BLKS.div_ceil(16) * 16;
+        let cs_off = full_off + slot.full_pages.len().div_ceil(16) * 16;
+        // SAFETY: `self.meta[0]` is a shared Metal buffer large enough for a single slot's page tables + cs_slot.
+        unsafe {
+            for (k, &pid) in slot.swa_pages.iter().enumerate() {
+                *mp.add(swa_off + k) = pid;
+            }
+            for (k, &pid) in slot.full_pages.iter().enumerate() {
+                *mp.add(full_off + k) = pid;
+            }
+            *mp.add(cs_off) = slot.cs_slot;
+        }
+
+        let cb = self.eng.gpu.cmd();
+        let e = Enc::new(&cb);
+        e.buf(&self.meta[0], 0, 7);
+        // Copy live private suffix SWA positions into `slot.swa_pages` at suffix offset `suf0`.
+        let swa_n = suf_len.min(EXT);
+        let swa_pos0 = p_len - swa_n;
+        let swa_suf0 = suf_len - swa_n;
+        let a_swa = CopyToPagedArgs {
+            n_pos: swa_n as u32,
+            pos0: swa_pos0 as u32,
+            src_cap: self.eng.swa_cap.get() as u32,
+            is_swa: 1,
+            pool_cap: self.pool.swa_cap as u32,
+            pt_off: swa_off as u32,
+            pt_mod: SWA_RING_BLKS as u32,
+            suf0: swa_suf0 as u32,
+        };
+        e.pso(&self.eng.gpu.pso("k_copy_kv_to_paged"));
+        e.buf(&self.eng.kv_swa.borrow(), 0, 3);
+        e.buf(&self.pool.swa, 0, 8);
+        e.bytes(&a_swa, 5);
+        e.dispatch((swa_n, NKV, N_SWA), 32);
+        e.barrier();
+        // Copy all private suffix Full positions `[prefix_len..p_len)` into `slot.full_pages` at `suf0 = 0`.
+        let a_full = CopyToPagedArgs {
+            n_pos: suf_len as u32,
+            pos0: prefix_len as u32,
+            src_cap: self.eng.full_cap.get() as u32,
+            is_swa: 0,
+            pool_cap: self.pool.full_cap as u32,
+            pt_off: full_off as u32,
+            pt_mod: SWA_RING_BLKS as u32,
+            suf0: 0,
+        };
+        e.buf(&self.eng.kv_full.borrow(), 0, 3);
+        e.buf(&self.pool.full, 0, 8);
+        e.bytes(&a_full, 5);
+        e.dispatch((suf_len, NKV, N_FULL), 32);
+        e.barrier();
+        // Broadcast conv state at `p_len % 3`.
+        let a_cs = CopyCsArgs {
+            dst_off: cs_off as u32,
+            n: 1,
+            max_batch: self.max_batch as u32,
+            prefix_len: p_len as u32,
+        };
+        e.pso(&self.eng.gpu.pso("k_broadcast_cs"));
+        e.buf(&self.eng.cs, 0, 4);
+        e.buf(&self.cs_pool, 0, 8);
+        e.bytes(&a_cs, 5);
+        e.dispatch((NCH.div_ceil(256), 1, N_SLOT), 256);
+        e.end();
+        cb.commit();
+        cb.waitUntilCompleted();
+
+        self.eng.release_batch();
+        slot.pos = p_len;
+        slot.suf = suf_len;
+        slot.next_tok = next_tok;
+        Ok(())
+    }
+
+    /// Fallible, cancellable, and live-telemetry variant of [`BatchEngine::generate_independent`],
+    /// automatically sharing any common token prefix (`>= 64` tokens) across workers via
+    /// [`BatchEngine::set_prefix`] + shared-prefix cascade attention while incrementing
+    /// `progress_tokens` and `completed_workers`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn try_generate_independent_with_progress(
+        &mut self,
+        prompts: &[Vec<u32>],
+        max_new: usize,
+        sample: Option<SampleCfg>,
+        eos: u32,
+        stop_on_eos: bool,
+        cancel: Option<&AtomicBool>,
+        progress_tokens: Option<&AtomicUsize>,
+        completed_workers: Option<&AtomicUsize>,
+        progress_prefill: Option<&AtomicUsize>,
+    ) -> Result<(Vec<Vec<u32>>, BatchStats), String> {
+        if prompts.is_empty() || max_new == 0 {
+            return Err("generate_independent requires non-empty prompts and max_new >= 1".into());
+        }
+
+        // Automatically activate shared-prefix cascade when >=2 prompts share a common prefix >= 64 tokens
+        // and every prompt has >=1 unique suffix token!
+        let lcp = Self::common_prefix_len(prompts);
+        let min_len = prompts.iter().map(|p| p.len()).min().unwrap_or(0);
+        let can_share_prefix = lcp >= 64 && min_len > lcp && lcp < self.max_ctx;
+        let mut shared_prefix_ckpt: Option<crate::engine::EngineCheckpoint> = None;
         let mut stats = BatchStats::default();
         let need_slice = sample.is_some_and(|s| !s.greedy());
-        if let Some(sc) = sample { self.init_rng(sc.seed, self.max_batch); }
+        if let Some(sc) = sample {
+            self.init_rng(sc.seed, self.max_batch);
+        }
+
+        if can_share_prefix {
+            let pre_swa_n = lcp.min(EXT);
+            let pre_swa_cap = (pre_swa_n + 64).div_ceil(64) * 64;
+            let pre_full_cap = (lcp + 64).div_ceil(64) * 64;
+            let pre_bytes = N_SWA * 2 * NKV * pre_swa_cap * HD * self.eng.kvb
+                + N_FULL * 2 * NKV * pre_full_cap * HD * self.eng.kvb
+                + CS_SEQ_ELEMS * 4;
+            let non_pre = self.pool.bytes() + self.cs_bytes() + self.act_bytes() + self.meta_bytes();
+            if non_pre.saturating_add(pre_bytes) <= (self.max_mem_bytes / 10).saturating_mul(8) {
+                let prefix_toks = &prompts[0][..lcp];
+                let (ckpt, pt) = self.set_prefix_and_checkpoint(prefix_toks)?;
+                stats.prompt_tokens += lcp;
+                stats.prompt_time += pt;
+                shared_prefix_ckpt = Some(ckpt);
+            } else {
+                self.prefix = None;
+            }
+        } else {
+            self.prefix = None;
+        }
+        let shared_prefix_len = if shared_prefix_ckpt.is_some() { lcp } else { 0 };
 
         let mut results = vec![Vec::new(); prompts.len()];
         let mut queue: VecDeque<usize> = (0..prompts.len()).collect();
         let mut active: Vec<SeqSlot> = Vec::with_capacity(self.max_batch);
+        let max_buf = self.eng.gpu.dev.maxBufferLength() as usize;
+        let swa_pb = PagedKvPool::swa_page_bytes(self.eng.kvb);
+        let full_pb = PagedKvPool::full_page_bytes(self.eng.kvb);
 
         while !queue.is_empty() || !active.is_empty() {
+            if cancel.is_some_and(|c| c.load(Ordering::Acquire)) {
+                for mut s in active.drain(..) {
+                    s.free_pages(&mut self.pool);
+                    self.free_cs(s.cs_slot);
+                }
+                return Err("generation cancelled".into());
+            }
             let room = self.max_batch.saturating_sub(active.len());
             if room > 0 && !queue.is_empty() {
+                let kv_limit = (self.kv_budget() / 20).saturating_mul(19);
+                let mut proj_full_pages: usize = active
+                    .iter()
+                    .map(|s| {
+                        let rem = s.max_new.saturating_sub(s.generated.len());
+                        (s.suf + rem + 32).div_ceil(KV_BLK)
+                    })
+                    .sum();
+                let mut proj_swa_pages: usize = active
+                    .iter()
+                    .map(|s| {
+                        let rem = s.max_new.saturating_sub(s.generated.len());
+                        (s.suf + rem + 32).div_ceil(KV_BLK).min(SWA_RING_BLKS)
+                    })
+                    .sum();
+
                 let mut admit = Vec::new();
                 while admit.len() < room {
-                    if let Some(id) = queue.pop_front() { admit.push((id, prompts[id].as_slice(), max_new)); }
-                    else { break; }
+                    let Some(id) = queue.pop_front() else {
+                        break;
+                    };
+                    let add_full = (prompts[id].len() + max_new + 32).div_ceil(KV_BLK);
+                    let add_swa = add_full.min(SWA_RING_BLKS);
+                    let next_full_bytes = proj_full_pages.saturating_add(add_full).saturating_mul(full_pb);
+                    let next_swa_bytes = proj_swa_pages.saturating_add(add_swa).saturating_mul(swa_pb);
+                    let exceeds = next_full_bytes > max_buf
+                        || next_swa_bytes > max_buf
+                        || next_full_bytes.saturating_add(next_swa_bytes) > kv_limit;
+                    if exceeds && (!active.is_empty() || !admit.is_empty()) {
+                        queue.push_front(id);
+                        break;
+                    }
+                    proj_full_pages += add_full;
+                    proj_swa_pages += add_swa;
+                    admit.push((id, prompts[id].as_slice(), max_new));
                 }
-                let (mut new_slots, ptoks, pt) = self.prefill_packed(&admit, sample);
-                stats.prompt_tokens += ptoks;
-                stats.prompt_time += pt;
-                let steer_cfg = self.eng.think_steer_cfg.get();
-                for mut s in new_slots.drain(..) {
-                    let tok0 = s.next_tok;
-                    s.in_thinking = step_in_thinking(s.in_thinking, tok0, steer_cfg);
-                    s.generated.push(tok0);
-                    stats.gen_tokens += 1;
-                    if (stop_on_eos && tok0 == eos) || max_new <= 1 {
-                        results[s.id] = std::mem::take(&mut s.generated);
-                        s.free_pages(&mut self.pool);
-                        self.free_cs(s.cs_slot);
+
+                if !admit.is_empty() {
+                    let (mut new_slots, ptoks, pt) = if let Some(ref pre_ckpt) = shared_prefix_ckpt {
+                        let t_suf = Instant::now();
+                        let mut suf_slots: Vec<SeqSlot> = Vec::with_capacity(admit.len());
+                        let mut total_suf_toks = 0usize;
+                        let (mut need_swa, mut need_full) = (0usize, 0usize);
+                        for &(_, toks, _) in &admit {
+                            let suf_len = toks.len().saturating_sub(shared_prefix_len);
+                            let pf = suf_len.div_ceil(KV_BLK);
+                            need_full += pf;
+                            need_swa += pf.min(SWA_RING_BLKS);
+                        }
+                        let kv_bud = self.kv_budget();
+                        if let Err(e) = self.pool.try_ensure_free(&self.eng.gpu, need_swa, need_full, kv_bud) {
+                            for mut s in active.drain(..) {
+                                s.free_pages(&mut self.pool);
+                                self.free_cs(s.cs_slot);
+                            }
+                            return Err(e);
+                        }
+                        for &(id, toks, max_n) in &admit {
+                            if cancel.is_some_and(|c| c.load(Ordering::Acquire)) {
+                                for mut s in suf_slots.drain(..) {
+                                    s.free_pages(&mut self.pool);
+                                    self.free_cs(s.cs_slot);
+                                }
+                                for mut s in active.drain(..) {
+                                    s.free_pages(&mut self.pool);
+                                    self.free_cs(s.cs_slot);
+                                }
+                                return Err("generation cancelled".into());
+                            }
+                            let suffix = &toks[shared_prefix_len..];
+                            total_suf_toks += suffix.len();
+                            let cs_slot = self.alloc_cs();
+                            let in_thinking = scan_in_thinking(toks, self.eng.think_steer_cfg.get());
+                            let mut slot = SeqSlot {
+                                id,
+                                cs_slot,
+                                pos: 0,
+                                suf: 0,
+                                swa_pages: Vec::new(),
+                                full_pages: Vec::new(),
+                                generated: Vec::new(),
+                                max_new: max_n,
+                                next_tok: 0,
+                                in_thinking,
+                                done: false,
+                            };
+                            if let Err(e) = self.prefill_suffix_from_checkpoint(
+                                &mut slot,
+                                pre_ckpt,
+                                shared_prefix_len,
+                                suffix,
+                                sample,
+                            ) {
+                                slot.free_pages(&mut self.pool);
+                                self.free_cs(slot.cs_slot);
+                                for mut s in suf_slots.drain(..) {
+                                    s.free_pages(&mut self.pool);
+                                    self.free_cs(s.cs_slot);
+                                }
+                                for mut s in active.drain(..) {
+                                    s.free_pages(&mut self.pool);
+                                    self.free_cs(s.cs_slot);
+                                }
+                                return Err(e);
+                            }
+                            if let Some(pf) = progress_prefill {
+                                pf.fetch_add(suffix.len(), Ordering::Relaxed);
+                            }
+                            suf_slots.push(slot);
+                        }
+                        self.eng.shrink_kv();
+                        (suf_slots, total_suf_toks, t_suf.elapsed())
                     } else {
-                        active.push(s);
+                        match self.try_prefill_packed_with_progress(&admit, sample, cancel, progress_prefill) {
+                            Ok(v) => v,
+                            Err(e) => {
+                                for mut s in active.drain(..) {
+                                    s.free_pages(&mut self.pool);
+                                    self.free_cs(s.cs_slot);
+                                }
+                                return Err(e);
+                            }
+                        }
+                    };
+                    stats.prompt_tokens += ptoks;
+                    stats.prompt_time += pt;
+                    let steer_cfg = self.eng.think_steer_cfg.get();
+                    for mut s in new_slots.drain(..) {
+                        let tok0 = s.next_tok;
+                        s.in_thinking = step_in_thinking(s.in_thinking, tok0, steer_cfg);
+                        s.generated.push(tok0);
+                        stats.gen_tokens += 1;
+                        if let Some(pt) = progress_tokens {
+                            pt.fetch_add(1, Ordering::Relaxed);
+                        }
+                        if (stop_on_eos && tok0 == eos) || max_new <= 1 {
+                            results[s.id] = std::mem::take(&mut s.generated);
+                            s.free_pages(&mut self.pool);
+                            self.free_cs(s.cs_slot);
+                            if let Some(cw) = completed_workers {
+                                cw.fetch_add(1, Ordering::Relaxed);
+                            }
+                        } else {
+                            active.push(s);
+                        }
                     }
                 }
             }
-            if active.is_empty() { break; }
+            if active.is_empty() {
+                break;
+            }
             stats.peak_batch = stats.peak_batch.max(active.len());
-            self.ensure_arena(active.len(), need_slice, false);
+            if let Err(e) = self.try_ensure_arena(active.len(), need_slice, false) {
+                for mut s in active.drain(..) {
+                    s.free_pages(&mut self.pool);
+                    self.free_cs(s.cs_slot);
+                }
+                return Err(e);
+            }
 
             let t_gen = Instant::now();
             let stop_when_freed = !queue.is_empty();
-            let (g_add, steps) = if stop_when_freed {
-                self.run_pipelined_decode_until(&mut active, &mut results, sample, eos, stop_on_eos, (self.max_batch / 4).max(1))
+            let retire_trigger = if stop_when_freed {
+                (self.max_batch / 4).max(1)
             } else {
-                self.run_pipelined_decode(&mut active, &mut results, sample, eos, stop_on_eos)
+                usize::MAX
+            };
+            let (g_add, steps) = match self.try_run_pipelined_decode_until(
+                &mut active,
+                &mut results,
+                sample,
+                eos,
+                stop_on_eos,
+                retire_trigger,
+                cancel,
+                progress_tokens,
+                completed_workers,
+            ) {
+                Ok(v) => v,
+                Err(e) => {
+                    for mut s in active.drain(..) {
+                        s.free_pages(&mut self.pool);
+                        self.free_cs(s.cs_slot);
+                    }
+                    return Err(e);
+                }
             };
             stats.gen_tokens += g_add;
             stats.decode_steps += steps;
@@ -1881,51 +2630,93 @@ impl<'a> BatchEngine<'a> {
         stats.kv_bytes = self.kv_bytes();
         stats.cs_bytes = self.cs_bytes();
         stats.act_bytes = self.act_bytes();
-        (results, stats)
+        Ok((results, stats))
     }
 
     fn run_pipelined_decode(
         &mut self, active: &mut Vec<SeqSlot>, results: &mut [Vec<u32>],
         sample: Option<SampleCfg>, eos: u32, stop_on_eos: bool,
     ) -> (usize, usize) {
-        self.run_pipelined_decode_until(active, results, sample, eos, stop_on_eos, usize::MAX)
+        self.try_run_pipelined_decode_until(
+            active,
+            results,
+            sample,
+            eos,
+            stop_on_eos,
+            usize::MAX,
+            None,
+            None,
+            None,
+        )
+        .unwrap_or_else(|e| panic!("{e}"))
     }
 
     /// 2-step GPU-pipelined decode loop. Drains cleanly when any sequence finishes & compacts `active`,
     /// or returns early once `retire_trigger` slots have freed up (for continuous batching admission).
-    fn run_pipelined_decode_until(
-        &mut self, active: &mut Vec<SeqSlot>, results: &mut [Vec<u32>],
-        sample: Option<SampleCfg>, eos: u32, stop_on_eos: bool, retire_trigger: usize,
-    ) -> (usize, usize) {
+    #[allow(clippy::too_many_arguments)]
+    fn try_run_pipelined_decode_until(
+        &mut self,
+        active: &mut Vec<SeqSlot>,
+        results: &mut [Vec<u32>],
+        sample: Option<SampleCfg>,
+        eos: u32,
+        stop_on_eos: bool,
+        retire_trigger: usize,
+        cancel: Option<&AtomicBool>,
+        progress_tokens: Option<&AtomicUsize>,
+        completed_workers: Option<&AtomicUsize>,
+    ) -> Result<(usize, usize), String> {
         let mut gen_tokens = 0usize;
         let mut steps = 0usize;
         let mut retired_count = 0usize;
 
         while !active.is_empty() {
-            if retired_count >= retire_trigger { break; }
+            if cancel.is_some_and(|c| c.load(Ordering::Acquire)) {
+                return Err("generation cancelled".into());
+            }
+            if retired_count >= retire_trigger {
+                break;
+            }
             let b_len = active.len();
             let tp0 = self.toks[0].contents().as_ptr() as *mut i32;
-            for (b, s) in active.iter().enumerate() { unsafe { *tp0.add(b) = s.next_tok as i32; } }
+            for (b, s) in active.iter().enumerate() {
+                unsafe {
+                    *tp0.add(b) = s.next_tok as i32;
+                }
+            }
 
             let mut inflight: VecDeque<(usize, usize, CmdBuf)> = VecDeque::new();
             let mut next_slot = 0usize;
             let mut lookahead = 0usize;
 
-            let submit = |this: &mut Self, active: &mut [SeqSlot], inflight: &mut VecDeque<(usize, usize, CmdBuf)>, next_slot: &mut usize, lookahead: &mut usize| -> bool {
+            let submit = |this: &mut Self,
+                          active: &mut [SeqSlot],
+                          inflight: &mut VecDeque<(usize, usize, CmdBuf)>,
+                          next_slot: &mut usize,
+                          lookahead: &mut usize|
+             -> Result<bool, String> {
                 let max_pos = active.iter().map(|s| s.pos + *lookahead).max().unwrap();
-                if max_pos + 1 >= this.max_ctx { return false; }
+                if max_pos + 1 >= this.max_ctx {
+                    return Ok(false);
+                }
                 let min_suf = active.iter().map(|s| s.suf + *lookahead).min().unwrap();
                 let (mut need_s, mut need_f) = (0usize, 0usize);
                 for s in active.iter() {
                     let (ns, nf) = s.pages_needed_for(s.suf + *lookahead);
-                    need_s += ns; need_f += nf;
+                    need_s += ns;
+                    need_f += nf;
                 }
                 if need_s > this.pool.free_swa_pages() || need_f > this.pool.free_full_pages() {
-                    for (_, _, cb) in inflight.iter() { cb.waitUntilCompleted(); }
+                    for (_, _, cb) in inflight.iter() {
+                        cb.waitUntilCompleted();
+                    }
                     let kv_bud = this.kv_budget();
-                    this.pool.ensure_free(&this.eng.gpu, need_s, need_f, kv_bud);
+                    this.pool
+                        .try_ensure_free(&this.eng.gpu, need_s, need_f, kv_bud)?;
                 }
-                for s in active.iter_mut() { s.ensure_pages_for(&mut this.pool, s.suf + *lookahead); }
+                for s in active.iter_mut() {
+                    s.ensure_pages_for(&mut this.pool, s.suf + *lookahead);
+                }
                 let m_idx = *next_slot;
                 let tin = *next_slot;
                 let tout = *next_slot ^ 1;
@@ -1936,12 +2727,14 @@ impl<'a> BatchEngine<'a> {
                 inflight.push_back((m_idx, tout, cb));
                 *next_slot ^= 1;
                 *lookahead += 1;
-                true
+                Ok(true)
             };
 
             let max_ctx = self.max_ctx;
             let can_submit_more = |active: &[SeqSlot], lookahead: usize| -> bool {
-                active.iter().all(|s| s.generated.len() + lookahead < s.max_new && s.pos + lookahead + 1 < max_ctx)
+                active
+                    .iter()
+                    .all(|s| s.generated.len() + lookahead < s.max_new && s.pos + lookahead + 1 < max_ctx)
             };
 
             if !can_submit_more(active, 0) {
@@ -1952,17 +2745,38 @@ impl<'a> BatchEngine<'a> {
                         s.free_pages(&mut self.pool);
                         self.free_cs(s.cs_slot);
                         retired_count += 1;
-                    } else { keep.push(s); }
+                        if let Some(cw) = completed_workers {
+                            cw.fetch_add(1, Ordering::Relaxed);
+                        }
+                    } else {
+                        keep.push(s);
+                    }
                 }
                 *active = keep;
                 continue;
             }
 
-            submit(self, active, &mut inflight, &mut next_slot, &mut lookahead);
+            if let Err(e) = submit(self, active, &mut inflight, &mut next_slot, &mut lookahead) {
+                for (_, _, cb) in inflight.drain(..) {
+                    cb.waitUntilCompleted();
+                }
+                return Err(e);
+            }
 
             loop {
+                if cancel.is_some_and(|c| c.load(Ordering::Acquire)) {
+                    for (_, _, cb) in inflight.drain(..) {
+                        cb.waitUntilCompleted();
+                    }
+                    return Err("generation cancelled".into());
+                }
                 if inflight.len() < 2 && can_submit_more(active, lookahead) {
-                    submit(self, active, &mut inflight, &mut next_slot, &mut lookahead);
+                    if let Err(e) = submit(self, active, &mut inflight, &mut next_slot, &mut lookahead) {
+                        for (_, _, cb) in inflight.drain(..) {
+                            cb.waitUntilCompleted();
+                        }
+                        return Err(e);
+                    }
                 }
                 let (_, tout, cb) = inflight.pop_front().unwrap();
                 cb.waitUntilCompleted();
@@ -1980,7 +2794,13 @@ impl<'a> BatchEngine<'a> {
                     s.next_tok = tok;
                     s.in_thinking = step_in_thinking(s.in_thinking, tok, steer_cfg);
                     gen_tokens += 1;
-                    if (stop_on_eos && tok == eos) || s.generated.len() >= s.max_new || s.pos + 1 >= self.max_ctx {
+                    if let Some(pt) = progress_tokens {
+                        pt.fetch_add(1, Ordering::Relaxed);
+                    }
+                    if (stop_on_eos && tok == eos)
+                        || s.generated.len() >= s.max_new
+                        || s.pos + 1 >= self.max_ctx
+                    {
                         s.done = true;
                         any_done = true;
                     }
@@ -2000,7 +2820,13 @@ impl<'a> BatchEngine<'a> {
                                 s.next_tok = tok;
                                 s.in_thinking = step_in_thinking(s.in_thinking, tok, steer_cfg);
                                 gen_tokens += 1;
-                                if (stop_on_eos && tok == eos) || s.generated.len() >= s.max_new || s.pos + 1 >= self.max_ctx {
+                                if let Some(pt) = progress_tokens {
+                                    pt.fetch_add(1, Ordering::Relaxed);
+                                }
+                                if (stop_on_eos && tok == eos)
+                                    || s.generated.len() >= s.max_new
+                                    || s.pos + 1 >= self.max_ctx
+                                {
                                     s.done = true;
                                 }
                             }
@@ -2013,6 +2839,9 @@ impl<'a> BatchEngine<'a> {
                             s.free_pages(&mut self.pool);
                             self.free_cs(s.cs_slot);
                             retired_count += 1;
+                            if let Some(cw) = completed_workers {
+                                cw.fetch_add(1, Ordering::Relaxed);
+                            }
                         } else {
                             keep.push(s);
                         }
@@ -2022,7 +2851,7 @@ impl<'a> BatchEngine<'a> {
                 }
             }
         }
-        (gen_tokens, steps)
+        Ok((gen_tokens, steps))
     }
 
     // ------------------------------------------------------------------------- Exact logits & token steppers (for check-batch!)
@@ -3109,4 +3938,74 @@ struct PackedMetaOffs {
     tok_pos: u32, tok_seq: u32, seq_start: u32, seq_len: u32, seq_p0: u32,
     seq_cs: u32, swa_pt: u32, full_pt: u32, qtiles: u32,
     nseq: usize, n_qtiles: usize,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn max_safe_batch_size_respects_fp16_memory_and_buffer_caps() {
+        let cap_10g = 10usize << 30;
+        let buf_4g = 4usize << 30;
+        let long_prompts = vec![25_000usize; 16];
+
+        // 16 FP16 streams of 25k + 3072 tokens exceed the 10 GiB cap and must downsize safely.
+        let safe_fp16 =
+            BatchEngine::max_safe_batch_size(&long_prompts, 3072, 2, 16, cap_10g, buf_4g);
+        assert!(
+            (1..=8).contains(&safe_fp16),
+            "expected FP16 25k batch to downsize cleanly to 1..=8, got {safe_fp16}"
+        );
+
+        // kv8 halves KV footprint and allows higher concurrency than FP16 under the same cap.
+        let safe_kv8 =
+            BatchEngine::max_safe_batch_size(&long_prompts, 3072, 1, 16, cap_10g, buf_4g);
+        assert!(
+            safe_kv8 >= safe_fp16 && safe_kv8 <= 16,
+            "expected kv8 concurrency ({safe_kv8}) >= fp16 ({safe_fp16})"
+        );
+
+        // If even a single prompt exceeds available memory, return 0 for sequential fallback.
+        let impossible =
+            BatchEngine::max_safe_batch_size(&[100_000], 8192, 2, 8, 512usize << 20, buf_4g);
+        assert_eq!(impossible, 0);
+
+        // Tight maxBufferLength individually caps SWA/Full pool buffer size.
+        let buf_capped = BatchEngine::max_safe_batch_size(
+            &long_prompts,
+            3072,
+            2,
+            16,
+            64usize << 30,
+            1usize << 30,
+        );
+        assert!(
+            (1..=4).contains(&buf_capped),
+            "expected 1 GiB maxBufferLength cap to bound batch size to 1..=4, got {buf_capped}"
+        );
+    }
+
+    #[test]
+    fn compute_safe_mem_limit_scales_above_10gb_on_64gb_unified_memory() {
+        let rec_64g_mac = 48usize << 30;
+        let weights_16_5g = 33usize << 29; // 16.5 GiB
+
+        // Default leaves 10 GiB headroom without artificially clamping to 10 GiB -> 21.5 GiB!
+        let default_64g = BatchEngine::compute_safe_mem_limit(rec_64g_mac, weights_16_5g, None);
+        assert_eq!(default_64g, 43usize << 29); // 21.5 GiB
+        assert!(default_64g > (20usize << 30));
+
+        // Explicit request up to hard_ceil (rec - weights - 6 GiB = 25.5 GiB) is honored and clamped above it.
+        let explicit_24g =
+            BatchEngine::compute_safe_mem_limit(rec_64g_mac, weights_16_5g, Some(24.0));
+        assert_eq!(explicit_24g, 24usize << 30);
+        let explicit_over =
+            BatchEngine::compute_safe_mem_limit(rec_64g_mac, weights_16_5g, Some(40.0));
+        assert_eq!(explicit_over, 51usize << 29); // 25.5 GiB hard ceiling
+
+        // Constrained RAM device floors cleanly at 512 MiB.
+        let constrained = BatchEngine::compute_safe_mem_limit(20usize << 30, 16usize << 30, None);
+        assert_eq!(constrained, 512usize << 20);
+    }
 }

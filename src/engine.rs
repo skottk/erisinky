@@ -244,6 +244,7 @@ struct AttnArgs {
     kconv_w: u32, vconv_w: u32, qclip_w: u32, relclip_w: u32, relbias_w: u32, tau: f32, kps: u32, nsplit: u32,
     ctr: u32, gate_off: u32, out_off: u32, pad: u32,
     sp0: u32, noown: u32, gstr: u32, istr: u32, idx0: u32, lastbias: f32,
+    vskip_tau: f32, ref_split: u32,
 }
 #[repr(C)] #[derive(Clone, Copy, Default)]
 struct DevCopyArgs { src: u32, dst: u32, n: u32, pad: u32 }
@@ -1413,6 +1414,8 @@ pub struct Engine {
     /// Opt-in per-slot (0..48) MoE-FFN-only skip bitmask during verify decode (keeps 100% of attention & KV!; `0` = default).
     pub skip_moe_mask: std::cell::Cell<u64>,
     /// Opt-in per-stage (`[Prelude, Pass0, Pass1, Pass2, Coda]`) MoE pruning override (`None` = use flat `verify_moe`).
+    /// Opt-in zero-VRAM `simd_ballot` cold Value-load skipping threshold for long-context full-attention decode (`0.0` = exact dense).
+    pub attn_vskip_tau: std::cell::Cell<f32>,
     pub per_stage_moe: std::cell::Cell<Option<[VerifyMoeOpt; 5]>>,
     /// Opt-in MoE pruning override applied ONLY to LoopCD's amateur reference Coda pass (`None` = normal Coda MoE).
     pub amateur_coda_moe: std::cell::Cell<Option<VerifyMoeOpt>>,
@@ -1464,6 +1467,13 @@ pub fn stage_of_slot(slot: usize) -> usize {
     else if slot < N_PHYS { 4 }
     else if slot < N_PHYS + (LOOP_END - LOOP_START) { 2 }
     else { 3 }
+}
+
+/// Resolve the effective `VerifyMoeOpt` for a given layer `slot`, preferring `per_stage` overrides
+/// over the flat `fallback` option.
+#[inline]
+pub fn effective_moe_opt(per_stage: Option<[VerifyMoeOpt; 5]>, fallback: VerifyMoeOpt, slot: usize) -> VerifyMoeOpt {
+    per_stage.map_or(fallback, |arr| arr[stage_of_slot(slot)])
 }
 
 impl Engine {
@@ -1646,6 +1656,7 @@ impl Engine {
             tail: std::cell::Cell::new(std::env::var("INK_NO_TAIL").is_err()),
             skip: Default::default(), n_pass_override: std::cell::Cell::new(N_PASS),
             skip_visit_mask: std::cell::Cell::new(0), skip_moe_mask: std::cell::Cell::new(0),
+            attn_vskip_tau: std::cell::Cell::new(0.0),
             per_stage_moe: std::cell::Cell::new(None), amateur_coda_moe: std::cell::Cell::new(None), use_pass2_slot_for_2p: std::cell::Cell::new(false),
             skip_pass0: std::cell::Cell::new(false),
             stop: std::cell::Cell::new(usize::MAX), done: std::cell::Cell::new(0),
@@ -3992,6 +4003,10 @@ impl Engine {
                 if !use_bridge && pass == n_pass - 1 && ip == 17 { cap_tap(&cx.e, Arena::vec(cur), 2); } // visit 41
                 cur = self.layer(cx, pos, slot_of(pass, ip), ip, cur, &mut blocks, msg, &mut va, &pinned);
             }
+            if self.think_steer_cfg.get().scale.abs() > 1e-6 {
+                cx.e.buf(&self.toks, 0, 6);
+            }
+            self.encode_think_steer_l17(&cx.e, 1, Arena::vec(cur), pass == n_pass - 1, pos as u32);
             bank = (*blocks.get(prelude_blocks.len() + 1).unwrap_or(&0), cur);
             if need_p0_ref == Some(pass) {
                 ref_bank = Some(bank);
@@ -4188,6 +4203,7 @@ impl Engine {
             ctr: 0, gate_off: ar.gate, out_off: ar.attn_g, gstr: kcap * HD as u32, istr: HD as u32, ..Default::default()
         };
         let nsplit;
+        let mut used_vskip_comb = false;
         if self.tier_on() {
             // disk tier: the keys older than the hot ring come from the file (staged in chunks, each its own dispatch writing
             // its share of the split partials); the hot ring is one more dispatch and also stores this token's K/V
@@ -4229,17 +4245,39 @@ impl Engine {
             self.go(e, C_ATTN, "k_attn", &a, (n2, NKV, 1), 128);
             nsplit = n1 + n2;
         } else {
-            // ---- attention (split-K) with the split combine + output gate fused into the last split per kv group
+            // ---- attention (split-K) with optional Zero-VRAM simd_ballot Cold Value-Load Skipping
             self.bind_kv(e, l.swa);
             let nkeys = if l.swa { (pos + 1).min(EXT) } else { pos + 1 };
-            let kps = Self::split_kps(nkeys);
-            nsplit = nkeys.div_ceil(kps);
-            let aa = AttnArgs { nkeys: nkeys as u32, first_pos: (pos + 1 - nkeys) as u32, ring: l.swa as u32, kps: kps as u32, nsplit: nsplit as u32,
-                                pad: self.sep_comb as u32, ..base };
-            self.go(e, C_ATTN, "k_attn", &aa, (nsplit, NKV, 1), 128);
+            let vskip_tau = self.attn_vskip_tau.get();
+            if !l.swa && vskip_tau > 0.0 && nkeys > 2 * EXT {
+                // Step 1: Tiny exact Local-1024 pre-pass (1 TG per KV head = 8 TGs, ~0.015 ms) into split 0.
+                let far_n = nkeys - EXT;
+                let far_splits_tgt = Self::split_target().max(16).min(MAX_SPLIT - 1);
+                let far_kps = KPS_CHUNK * far_n.div_ceil(KPS_CHUNK * far_splits_tgt).max(far_n.div_ceil(KPS_CHUNK * (MAX_SPLIT - 1)));
+                let n_far = far_n.div_ceil(far_kps);
+                nsplit = 1 + n_far;
+                let loc_a = AttnArgs {
+                    nkeys: EXT as u32, first_pos: far_n as u32, ring: 0, kps: EXT as u32,
+                    nsplit: nsplit as u32, sp0: 0, noown: 0, pad: 1, vskip_tau: 0.0, ref_split: 0, ..base
+                };
+                self.go(e, C_ATTN, "k_attn", &loc_a, (1, NKV, 1), 128);
+                // Step 2: Far splits [0 .. far_n) skip cold FP16 V loads via simd_ballot + L_kept renorm.
+                let far_a = AttnArgs {
+                    nkeys: far_n as u32, first_pos: 0, ring: 0, kps: far_kps as u32,
+                    nsplit: nsplit as u32, sp0: 1, noown: 1, pad: 1, vskip_tau, ref_split: 0, ..base
+                };
+                self.go(e, C_ATTN, "k_attn", &far_a, (n_far, NKV, 1), 128);
+                used_vskip_comb = true;
+            } else {
+                let kps = Self::split_kps(nkeys);
+                nsplit = nkeys.div_ceil(kps);
+                let aa = AttnArgs { nkeys: nkeys as u32, first_pos: (pos + 1 - nkeys) as u32, ring: l.swa as u32, kps: kps as u32, nsplit: nsplit as u32,
+                                    pad: self.sep_comb as u32, ..base };
+                self.go(e, C_ATTN, "k_attn", &aa, (nsplit, NKV, 1), 128);
+            }
         }
         let e = &cx.e;
-        if self.sep_comb || self.tier_on() || self.prune.borrow().is_some() {
+        if used_vskip_comb || self.sep_comb || self.tier_on() || self.prune.borrow().is_some() {
             let ca = CombineArgs { part_off: ar.part, nsplit: nsplit as u32, gate_off: ar.gate, out_off: ar.attn_g };
             self.go(e, C_COMB, "k_attn_combine", &ca, (NH, 1, 1), 128);
         }
@@ -4283,14 +4321,20 @@ impl Engine {
             self.mix(e, C_MIXF, &[self.mix_job(&st, l.ffn_res_query as i32, 1, &[ar.fin], &[l.ffn_norm as i32])]);
             ar.fin
         };
-        // ---- router with fused top-k (last threadgroup)
+        // ---- router with fused top-k (or separate adaptive-k top-k when MoE pruning is active)
         let sel = ar.sel_log + ((self.done.get() - 1) * 16) as u32;
-        let rpost = MvArgs { post: (!self.sep_topk) as u32, ctr: 12, bias_off: l.exp_bias, sel_off: sel, wscale: self.wscale, ..Default::default() };
+        let moe_eff = effective_moe_opt(self.per_stage_moe.get(), self.verify_moe.get(), slot);
+        let moe_p0 = moe_eff.pack();
+        let force_sep_topk = self.sep_topk || moe_p0 != 0;
+        let rpost = MvArgs { post: (!force_sep_topk) as u32, ctr: 12, bias_off: l.exp_bias, sel_off: sel, wscale: self.wscale, ..Default::default() };
         self.mv_post(e, C_ROUTER, &[Self::seg_pb(l.router, NEXP as u32, E as u32, x_off, ar.rlog)], rpost);
         let mut live: Vec<usize> = blocks.clone(); live.push(mid); live.extend_from_slice(pinned);
         let out = va.alloc(&live);
-        let topk_args = MoeArgs { logits_off: ar.rlog, bias_off: l.exp_bias, sel_off: sel, wscale: self.wscale, ..Default::default() };
-        if self.sep_topk { self.go(e, C_ROUTER, "k_topk", &topk_args, (1, 1, 1), 32); }
+        let topk_args = MoeArgs {
+            logits_off: ar.rlog, bias_off: l.exp_bias, sel_off: sel, wscale: self.wscale,
+            pad: [moe_p0, moe_eff.pack_renorm(), 0], ..Default::default()
+        };
+        if force_sep_topk { self.go(e, C_ROUTER, "k_topk", &topk_args, (1, 1, 1), 32); }
         let ma = MoeArgs {
             logits_off: ar.rlog, bias_off: l.exp_bias, sel_off: sel, x_off,
             norm_off: -1, ss_off: -1, ss_n: 0, eps: self.eps,
@@ -5462,5 +5506,191 @@ impl Engine {
             }
         }
         out
+    }
+}
+
+#[cfg(test)]
+mod adaptive_moe_tests {
+    use super::*;
+
+    /// CPU reference implementation of `k_topk` / `k_topk_b` adaptive-k cumulative-mass pruning
+    /// with decoupled geometric renormalization (`renorm_k2`, `renorm_damp_pct`).
+    fn cpu_topk_adaptive(
+        ids: [u8; TOPK],
+        weights: [f32; TOPK],
+        wscale: f32,
+        opt: VerifyMoeOpt,
+    ) -> ([u8; TOPK], [f32; TOPK]) {
+        let wsum: f32 = weights.iter().sum();
+        let pad0 = opt.pack();
+        let pad1 = opt.pack_renorm();
+        if pad0 == 0 {
+            let mut out_w = [0.0f32; TOPK];
+            for k in 0..TOPK {
+                out_w[k] = weights[k] / (wsum + 1e-20f32) * wscale;
+            }
+            return (ids, out_w);
+        }
+        let moe_topk = (pad0 & 0xFF) as usize;
+        let moe_pin_k = ((pad0 >> 16) & 0xFF) as usize;
+        let moe_mass_pct = ((pad0 >> 24) & 0xFF) as usize;
+        let k_cap = if moe_topk > 0 { moe_topk.min(TOPK) } else { TOPK };
+        let renorm_damp_pct = ((pad1 >> 8) & 0xFF) as usize;
+        let renorm_alpha = ((renorm_damp_pct as f32) * 0.01).min(1.0);
+
+        let mut kept = [false; TOPK];
+        if moe_mass_pct > 0 {
+            let min_k = if moe_pin_k > 0 { moe_pin_k.min(k_cap) } else { 4.min(k_cap) };
+            let thr = (moe_mass_pct as f32) * 0.01 * wsum;
+            let mut cum = 0.0f32;
+            for k in 0..k_cap {
+                let prev = cum;
+                cum += weights[k];
+                kept[k] = k < min_k || prev < thr;
+            }
+        } else {
+            for k in 0..k_cap {
+                kept[k] = true;
+            }
+        }
+        let wsum_eff: f32 = (0..TOPK).map(|k| if kept[k] { weights[k] } else { 0.0 }).sum();
+        let wsum_denom = if renorm_damp_pct > 0 && wsum_eff > 1e-20 {
+            wsum_eff.powf(1.0 - renorm_alpha) * wsum.max(wsum_eff).powf(renorm_alpha)
+        } else {
+            wsum_eff
+        };
+        let mut out_ids = [255u8; TOPK];
+        let mut out_w = [0.0f32; TOPK];
+        for k in 0..TOPK {
+            if kept[k] {
+                out_ids[k] = ids[k];
+                out_w[k] = weights[k] / (wsum_denom + 1e-20f32) * wscale;
+            }
+        }
+        (out_ids, out_w)
+    }
+
+    #[test]
+    fn effective_moe_opt_uses_per_stage_and_triggers_sep_topk() {
+        let m75 = VerifyMoeOpt {
+            topk: 0,
+            budget: 0,
+            pin_k: 2,
+            mass_pct: 75,
+            renorm_k2: 8,
+            renorm_damp_pct: 50,
+            root_pin: 0,
+        };
+        let m80 = VerifyMoeOpt {
+            topk: 0,
+            budget: 0,
+            pin_k: 3,
+            mass_pct: 80,
+            renorm_k2: 8,
+            renorm_damp_pct: 50,
+            root_pin: 0,
+        };
+        let per_stage = Some([VerifyMoeOpt::exact(), VerifyMoeOpt::exact(), m75, m80, VerifyMoeOpt::exact()]);
+        // Prelude (slot 0..6) and Coda (slot 18..24) stay exact (pack == 0)
+        assert_eq!(effective_moe_opt(per_stage, VerifyMoeOpt::exact(), 0).pack(), 0);
+        assert_eq!(effective_moe_opt(per_stage, VerifyMoeOpt::exact(), 19).pack(), 0);
+        // Pass 1 (slot 24..36) gets m75, Pass 2 (slot 36..48) gets m80
+        assert_eq!(effective_moe_opt(per_stage, VerifyMoeOpt::exact(), 25), m75);
+        assert_eq!(effective_moe_opt(per_stage, VerifyMoeOpt::exact(), 40), m80);
+        assert_ne!(effective_moe_opt(per_stage, VerifyMoeOpt::exact(), 25).pack(), 0);
+    }
+
+    #[test]
+    fn adaptive_moe_prunes_skewed_and_preserves_exact() {
+        let ids = [10, 20, 30, 40, 50, 60, 70, 80];
+        let skewed = [0.80, 0.08, 0.04, 0.03, 0.02, 0.01, 0.01, 0.01];
+        let (ex_ids, ex_w) = cpu_topk_adaptive(ids, skewed, 2.5, VerifyMoeOpt::exact());
+        assert_eq!(ex_ids, ids);
+        assert!((ex_w.iter().sum::<f32>() - 2.5).abs() < 1e-5);
+
+        let opt = VerifyMoeOpt {
+            topk: 0,
+            budget: 0,
+            pin_k: 2,
+            mass_pct: 75,
+            renorm_k2: 8,
+            renorm_damp_pct: 50,
+            root_pin: 0,
+        };
+        let (pr_ids, pr_w) = cpu_topk_adaptive(ids, skewed, 2.5, opt);
+        // 0.80 already exceeds 75% of 1.0, so pin_k=2 keeps slots 0 and 1, prunes 2..8 to 255 / 0.0
+        assert_eq!(&pr_ids[..2], &[10, 20]);
+        assert_eq!(&pr_ids[2..], &[255; 6]);
+        assert!(pr_w[0] > 0.0 && pr_w[1] > 0.0);
+        assert!(pr_w[2..].iter().all(|&w| w == 0.0));
+        // Decoupled geometric renorm keeps sum slightly below full wscale (not over-amplified)
+        let pr_sum: f32 = pr_w.iter().sum();
+        assert!(pr_sum < 2.5 && pr_sum > 2.2, "unexpected renorm sum: {pr_sum}");
+
+        // Uniform weights: 75% of 8 = 6 experts kept
+        let uniform = [0.125; 8];
+        let (u_ids, _) = cpu_topk_adaptive(ids, uniform, 1.0, opt);
+        assert_eq!(u_ids.iter().filter(|&&id| id != 255).count(), 6);
+    }
+
+    #[test]
+    fn vskip_renorm_preserves_needles_skips_cold_values_and_beats_unrenorm() {
+        // Synthetic far split + Local-1024 reference: 254 cold keys (logit -6.0) + 2 far needles (logit +5.0),
+        // local reference has (m_ref = 6.0, l_ref = 4.0).
+        let n_far = 256usize;
+        let mut logits = vec![-6.0f32; n_far];
+        logits[37] = 5.0;
+        logits[188] = 5.5;
+        // Cold tokens around the local mean (1.5): renorm preserves the convex-combination scale
+        // whereas unrenormalized L_full biases the output norm downward toward 0.
+        let vals: Vec<f32> = (0..n_far)
+            .map(|i| if i == 37 || i == 188 { 2.0 } else { 1.5 })
+            .collect();
+        let (m_ref, l_ref, o_ref) = (6.0f32, 4.0f32, 4.0f32 * 1.5);
+
+        // Exact attention (with zero-logit sink)
+        let mut m_all = 0.0f32.max(m_ref);
+        for &x in &logits { m_all = m_all.max(x); }
+        let mut l_exact = (-m_all).exp() + l_ref * (m_ref - m_all).exp();
+        let mut o_exact = o_ref * (m_ref - m_all).exp();
+        for i in 0..n_far {
+            let w = (logits[i] - m_all).exp();
+            l_exact += w;
+            o_exact += w * vals[i];
+        }
+        let y_exact = o_exact / l_exact;
+
+        // V-skip with tau = 1e-4 and L_kept renormalization
+        let tau = 1e-4f32;
+        let mut m = f32::NEG_INFINITY;
+        let mut l_full = 0.0f32;
+        let mut l_kept = 0.0f32;
+        let mut o_far = 0.0f32;
+        let mut kept_cnt = 0usize;
+        for i in 0..n_far {
+            let mx = m.max(logits[i]);
+            let sc = if m.is_finite() { (m - mx).exp() } else { 0.0 };
+            l_full = l_full * sc + (logits[i] - mx).exp();
+            l_kept *= sc;
+            o_far *= sc;
+            m = mx;
+            let pr = (logits[i] - m).exp();
+            let ref_s = l_ref * (m_ref - m).exp();
+            let sink_s = (-m).exp();
+            if pr > tau * (l_full + ref_s + sink_s) {
+                kept_cnt += 1;
+                o_far += pr * vals[i];
+                l_kept += pr;
+            }
+        }
+        assert_eq!(kept_cnt, 2, "must keep ONLY the 2 needle tokens, skipping 254/256 cold V loads");
+        let m_c = 0.0f32.max(m_ref).max(m);
+        let l_c_renorm = (-m_c).exp() + l_ref * (m_ref - m_c).exp() + l_kept * (m - m_c).exp();
+        let l_c_unrenorm = (-m_c).exp() + l_ref * (m_ref - m_c).exp() + l_full * (m - m_c).exp();
+        let o_c = o_ref * (m_ref - m_c).exp() + o_far * (m - m_c).exp();
+        let err_renorm = (o_c / l_c_renorm - y_exact).abs();
+        let err_unrenorm = (o_c / l_c_unrenorm - y_exact).abs();
+        assert!(err_renorm < 1e-3, "renorm error too large: {err_renorm}");
+        assert!(err_renorm <= err_unrenorm + 1e-6);
     }
 }

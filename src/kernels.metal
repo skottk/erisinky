@@ -516,6 +516,8 @@ struct AttnArgs {
     // and stores the token's own K/V); row (g, idx) of the bound K/V lives at g * gstr + idx * istr; idx = pos - idx0 if !ring
     uint sp0, noown, gstr, istr, idx0;
     float lastbias;      // dev (key eviction experiments): added to the score of the dispatch's last key
+    float vskip_tau;     // >0: zero-VRAM simd_ballot cold Value-load skipping threshold (with L_kept renorm)
+    uint ref_split;      // split index holding Local-1024 exact (M_ref, L_ref) when vskip_tau > 0
 };
 #define KVROW(g, idx) ((g) * a.gstr + (idx) * a.istr)
 #define KVIDX(p) (a.ring ? ((p) % a.cap) : ((p) - a.idx0))
@@ -600,7 +602,16 @@ kernel void k_attn(device const uchar * PB [[buffer(1)]], device float * A [[buf
     device const float * relb = (device const float *) (PB + a.relbias_w);
     // ---- barrier-free per-simdgroup online softmax over 8-key blocks (4 lanes per key for the scores)
     const ushort kk = lane / 4, pp = lane % 4;
-    float m[3] = {NEG_INF_F, NEG_INF_F, NEG_INF_F}, l[3] = {0, 0, 0};
+    float m[3] = {NEG_INF_F, NEG_INF_F, NEG_INF_F}, l[3] = {0, 0, 0}, l_kept[3] = {0, 0, 0};
+    float m_ref[3] = {NEG_INF_F, NEG_INF_F, NEG_INF_F}, l_ref[3] = {0, 0, 0};
+    const bool use_vskip = a.vskip_tau > 0.0f;
+    if (use_vskip) {
+        for (int h = 0; h < 3; h++) {
+            device const float * Pref = A + a.part_off + ((g * 3 + h) * a.nsplit + a.ref_split) * (HD + 2);
+            m_ref[h] = Pref[0];
+            l_ref[h] = Pref[1];
+        }
+    }
     float4 o[3] = {0, 0, 0};
     float4 rl[3];
     for (int h = 0; h < 3; h++) rl[h] = *(threadgroup const float4 *) (&rs[h][pp * 4]);
@@ -649,31 +660,64 @@ kernel void k_attn(device const uchar * PB [[buffer(1)]], device float * A [[buf
             pr[h] = exp(t - mx);
             l[h] = l[h] * sc_[h] + simd_sum(pr[h]) * 0.25f;
             m[h] = mx;
+            if (use_vskip) l_kept[h] *= sc_[h];
             o[h] *= sc_[h];
         }
 #ifdef KV8
         // each stored value vector's scale goes into its key's probability (the token's own vector is already scaled)
         { const float vsc = (p == a.pos) ? 1.0f : kv_vscale(KV + a.v_base + KVROW(g, idx)); for (int h = 0; h < 3; h++) pr[h] *= vsc; }
 #endif
-        // V: lane owns dims [4*lane, 4*lane+4); 8 keys of this block
-        for (ushort q = 0; q < 8; q++) {
-            const uint jq = jb + q;
-            if (jq >= j1) break;
-            const uint pq = a.first_pos + jq;
-            const uint iq = KVIDX(pq);
-            const float4 v = (pq == a.pos) ? *(threadgroup const float4 *) (&vc[lane * 4])
+        if (use_vskip) {
+            // Zero-VRAM simd_ballot cold Value-load skipping against exact Local-1024 + sink denominator.
+            float thr[3];
+            for (int h = 0; h < 3; h++) {
+                const float ref_s = (m_ref[h] <= NEG_INF_CMP) ? 0.0f : (l_ref[h] * exp(m_ref[h] - m[h]));
+                const float sink_s = (m[h] <= NEG_INF_CMP) ? 0.0f : exp(-m[h]);
+                thr[h] = a.vskip_tau * (l[h] + ref_s + sink_s);
+            }
+            const bool hot = valid && (pp == 0) && (pr[0] > thr[0] || pr[1] > thr[1] || pr[2] > thr[2]);
+            uint mask = uint((simd_vote::vote_t) simd_ballot(hot));
+            while (mask != 0u) {
+                const ushort bit = ctz(mask);
+                mask &= (mask - 1u);
+                const ushort q = bit >> 2;
+                const uint jq = jb + q;
+                if (jq >= j1) break;
+                const uint pq = a.first_pos + jq;
+                const uint iq = KVIDX(pq);
+                const float4 v = (pq == a.pos) ? *(threadgroup const float4 *) (&vc[lane * 4])
 #ifdef KV8
-                                           : float4(char4(*(device const packed_char4 *) (KV + a.v_base + KVROW(g, iq) + lane * 4)));
+                                               : float4(char4(*(device const packed_char4 *) (KV + a.v_base + KVROW(g, iq) + lane * 4)));
 #else
-                                           : float4(*(device const half4 *) (KV + a.v_base + KVROW(g, iq) + lane * 4));
+                                               : float4(*(device const half4 *) (KV + a.v_base + KVROW(g, iq) + lane * 4));
 #endif
-            for (int h = 0; h < 3; h++) o[h] += simd_shuffle(pr[h], q * 4) * v;
+                for (int h = 0; h < 3; h++) {
+                    const float wq = simd_shuffle(pr[h], bit);
+                    o[h] += wq * v;
+                    l_kept[h] += wq;
+                }
+            }
+        } else {
+            // V: lane owns dims [4*lane, 4*lane+4); 8 keys of this block
+            for (ushort q = 0; q < 8; q++) {
+                const uint jq = jb + q;
+                if (jq >= j1) break;
+                const uint pq = a.first_pos + jq;
+                const uint iq = KVIDX(pq);
+                const float4 v = (pq == a.pos) ? *(threadgroup const float4 *) (&vc[lane * 4])
+#ifdef KV8
+                                               : float4(char4(*(device const packed_char4 *) (KV + a.v_base + KVROW(g, iq) + lane * 4)));
+#else
+                                               : float4(*(device const half4 *) (KV + a.v_base + KVROW(g, iq) + lane * 4));
+#endif
+                for (int h = 0; h < 3; h++) o[h] += simd_shuffle(pr[h], q * 4) * v;
+            }
         }
     }
     // ---- merge the 4 simdgroups' partial softmax states
     threadgroup float ms_[4][3], ls_[4][3];
     threadgroup float4 os_[4][3][32];
-    if (lane == 0) for (int h = 0; h < 3; h++) { ms_[sg][h] = m[h]; ls_[sg][h] = l[h]; }
+    if (lane == 0) for (int h = 0; h < 3; h++) { ms_[sg][h] = m[h]; ls_[sg][h] = use_vskip ? l_kept[h] : l[h]; }
     for (int h = 0; h < 3; h++) os_[sg][h][lane] = o[h];
     threadgroup_barrier(mem_flags::mem_threadgroup);
     for (int h = 0; h < 3; h++) {
@@ -718,8 +762,10 @@ kernel void k_attn_combine(device float * A [[buffer(2)]], constant CombineArgs 
     for (uint s = 0; s < a.nsplit; s++) M = max(M, P[s * (HD + 2)]);
     float L = exp(-M), o = 0;
     for (uint s = 0; s < a.nsplit; s++) {
+        const float ls = P[s * (HD + 2) + 1];
+        if (ls <= 0.0f) continue;
         const float w = exp(P[s * (HD + 2)] - M);
-        L += w * P[s * (HD + 2) + 1];
+        L += w * ls;
         o += w * P[s * (HD + 2) + 2 + tid];
     }
     const uint i = h * HD + tid;
@@ -759,9 +805,46 @@ kernel void k_topk(device const uchar * PB [[buffer(1)]], device float * A [[buf
         if (lane == (ushort) k) { myid = win; myw = pw; }
         wsum += pw;
     }
+    if (a.pad0 == 0u) {
+        if (lane < TOPK) {
+            A[a.sel_off + lane] = (float) myid;
+            A[a.sel_off + TOPK + lane] = myw / (wsum + 1e-20f) * a.wscale;
+        }
+        return;
+    }
+    // Adaptive-k MoE pruning (pad0) & decoupled geometric renorm (pad1), matching k_topk_b!
+    const uint moe_topk = a.pad0 & 0xFFu;
+    const uint moe_pin_k = (a.pad0 >> 16) & 0xFFu;
+    const uint moe_mass_pct = (a.pad0 >> 24) & 0xFFu;
+    const uint k_cap = (moe_topk > 0u) ? min(moe_topk, (uint) TOPK) : (uint) TOPK;
+    const uint renorm_k2 = a.pad1 & 0xFFu;
+    const uint renorm_damp_pct = (a.pad1 >> 8) & 0xFFu;
+    const float renorm_alpha = min(float(renorm_damp_pct) * 0.01f, 1.0f);
+    const int k_ref_end = (renorm_damp_pct > 0u && renorm_k2 > (uint) TOPK) ? (int) min(renorm_k2, 16u) : TOPK;
+    float wsum_ref = wsum;
+    for (int k = TOPK; k < k_ref_end; k++) {
+        float bv = sel[0]; int bi = 0;
+        for (int i = 1; i < 4; i++) if (sel[i] > bv) { bv = sel[i]; bi = i; }
+        const float mv = simd_max(bv);
+        const int win = simd_min((bv == mv) ? (int) (lane * 4 + bi) : 1 << 20);
+        const float pw = simd_shuffle(pr[win % 4], (ushort) (win / 4));
+        if ((int) (lane * 4 + bi) == win) sel[bi] = NEG_INF_F;
+        wsum_ref += pw;
+    }
+    bool kept = (lane < k_cap);
+    if (moe_mass_pct > 0u) {
+        const uint min_k = (moe_pin_k > 0u) ? min(moe_pin_k, k_cap) : min(4u, k_cap);
+        const float cum = simd_prefix_inclusive_sum(lane < k_cap ? myw : 0.0f);
+        const float thr = (float(moe_mass_pct) * 0.01f) * wsum;
+        kept = (lane < k_cap) && (lane < min_k || (cum - myw) < thr);
+    }
+    const float wsum_eff = simd_sum(kept ? myw : 0.0f);
+    const float wsum_denom = (renorm_damp_pct > 0u && wsum_eff > 1e-20f)
+        ? (pow(wsum_eff, 1.0f - renorm_alpha) * pow(max(wsum_ref, wsum_eff), renorm_alpha))
+        : wsum_eff;
     if (lane < TOPK) {
-        A[a.sel_off + lane] = (float) myid;
-        A[a.sel_off + TOPK + lane] = myw / (wsum + 1e-20f) * a.wscale;
+        A[a.sel_off + lane] = kept ? (float) myid : 255.0f;
+        A[a.sel_off + TOPK + lane] = kept ? (myw / (wsum_denom + 1e-20f) * a.wscale) : 0.0f;
     }
 }
 
@@ -771,6 +854,7 @@ kernel void k_moe_gu(device const uchar * W [[buffer(0)]], device const uchar * 
                      uint2 tgp [[threadgroup_position_in_grid]], ushort sg [[simdgroup_index_in_threadgroup]], ushort lane [[thread_index_in_simdgroup]]) {
     const uint k = tgp.y;
     const int e = (int) A[a.sel_off + k];
+    if (e < 0 || e >= NEXP) return;
     const uint i = tgp.x * GU_NSG + sg;
     const ulong base = (ulong(a.gu_hi) << 32 | a.gu_lo) + (ulong) e * a.gu_expert_bytes;
     device const uchar * wp[2] = { W + base + (ulong) i * a.gu_row_bytes, W + base + (ulong) (FF + i) * a.gu_row_bytes };
@@ -823,10 +907,11 @@ kernel void k_moe_down(device const uchar * W [[buffer(0)]], device const uchar 
     float acc[DN_NR] = {0, 0};
     for (int s = 0; s < 9; s++) {
         const int f = lane + 32 * s, k = f / 36, b = f % 36;
+        const int e = (int) A[a.sel_off + k];
+        if (e < 0 || e >= NEXP) continue;
         device const float4 * x4 = (device const float4 *) (A + a.act_off + k * FF + b * 32);
         float4 xv[8];
         for (int i = 0; i < 8; i++) xv[i] = x4[i];
-        const int e = (int) A[a.sel_off + k];
         down_rows<DN_NR>(W + base + (ulong) e * a.dn_expert_bytes, row0, a.dn_row_bytes, a.dn_type, b, xv, A[a.sel_off + TOPK + k], acc);
     }
     for (int rr = 0; rr < DN_NR; rr++) {
