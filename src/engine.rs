@@ -165,6 +165,7 @@ pub const KERNELS: &[&str] = &[
     "k_topk", "k_norm",
     "k_gemm", "k_moe_gemm", "k_gemm_t", "k_moe_gemm_t", "k_topk_b", "k_moe_route", "k_moe_comb_b", "k_postconv_b", "k_state_upd", "k_kvprep_b", "k_attn_b", "k_attn_bt", "k_ctrl_apply_b", "k_tohalf", "k_gemm_sg8", "k_gemm_sg4", "k_gemm_sg8_p", "k_gemm_sg4_p", "k_moe_sg8", "k_moe_sg4", "k_moe_sg8_p", "k_moe_sg4_p", "k_ctrl_gf", "k_ctrl_gf4", "k_ctrl_gf_p", "k_ctrl_gf4_p", "k_moe_route3", "k_moe_comb_h", "k_attn_h", "k_attn_h_p", "k_kvcopy", "k_mix_b_1_1", "k_mix_b_2_1", "k_mix_b_3_1", "k_mix_b_4_1", "k_mix_b_5_1", "k_mix_b_6_1", "k_mix_b_1_3", "k_mix_b_2_3", "k_mix_b_3_3", "k_mix_b_4_3", "k_mix_b_5_3", "k_mix_b_6_3", "k_mix_b_1_4", "k_mix_b_2_4", "k_mix_b_3_4", "k_mix_b_4_4", "k_mix_b_5_4", "k_mix_b_6_4", "k_mix_b_id",
     "k_touch",
+    "k_batch_projection16",
     "k_moe_route4", "k_moe_dir_gu1", "k_moe_dir_gu2", "k_moe_dir_dn1", "k_moe_dir_dn2",
     "k_wo_post_sg8", "k_wo_post_sg4", "k_wo_post_sg8_p", "k_wo_post_sg4_p", "k_moe_comb_post_b", "k_p0_bridge_sg8", "k_p0_bridge_sg4",
     "k_steer_batch_f32", "k_spec_cs_stash", "k_spec_cs_commit",

@@ -990,6 +990,22 @@ impl<'a> BatchEngine<'a> {
     pub(crate) fn gemm_h(&self, e: &Enc, cls: u32, segs: &[HSeg], t: usize) {
         let mut a = GemmHArgs { nseg: segs.len() as u32, t: t as u32, ..Default::default() };
         let mut tiles = 0u32;
+        // Same HSeg / GemmHArgs bindings and reduction order as k_gemm_sg.
+        // Cover one tile of 16 output rows with one SIMD group.
+        if matches!(cls, C_CTRLD | C_ROUTER) && (1..=8).contains(&t)
+            && !segs.is_empty() && segs.iter().all(|s| {
+                s.wsrc == 1 && s.wtype == crate::gguf::T_BF16 && s.k % 32 == 0
+                    && s.nrows % 16 == 0 && s.nrows > 0
+            })
+        {
+            for (i, sg) in segs.iter().enumerate() {
+                a.seg[i] = *sg;
+                a.seg[i].tile_start = tiles;
+                tiles += sg.nrows / 16;
+            }
+            self.go(e, cls, "k_batch_projection16", &a, (tiles as usize, 1, 1), 32);
+            return;
+        }
         for (i, sg) in segs.iter().enumerate() { a.seg[i] = *sg; a.seg[i].tile_start = tiles; tiles += sg.nrows.div_ceil(64); }
         if t > 64 { self.go(e, cls, self.eng.sg_kernel("k_gemm_sg8", "k_gemm_sg8_p"), &a, (t.div_ceil(128), tiles as usize, 1), 256); }
         else { self.go(e, cls, self.eng.sg_kernel("k_gemm_sg4", "k_gemm_sg4_p"), &a, (1, tiles as usize, 1), 128); }

@@ -21,6 +21,54 @@
 #define KV_SLOT_ELEMS (2ul * NKV * KV_BLK * HD)
 #define NTC_B 4
 
+// One group per 16 rows. Each lane converts 16 contiguous BF16 values.
+// Preserve the existing 32-wide K traversal and tensor multiply-accumulate.
+kernel void k_batch_projection16(device const uchar * PB [[buffer(1)]],
+                                 device float * A [[buffer(2)]],
+                                 constant GemmHArgs & args [[buffer(5)]],
+                                 uint tile [[threadgroup_position_in_grid]],
+                                 ushort lane [[thread_index_in_simdgroup]]) {
+    uint si = 0;
+    while (si + 1 < args.nseg && tile >= args.seg[si + 1].tile_start) si++;
+    constant HSeg & s = args.seg[si];
+    const uint row = (tile - s.tile_start) * 16;
+    device const uchar * wr = PB + s.w_lo + (ulong)(row + lane / 2) * s.row_bytes;
+    threadgroup half weights[2][16 * 32];
+    auto w0 = tensor<threadgroup half, dextents<int32_t, 2>, tensor_inline>(
+        weights[0], dextents<int32_t, 2>(32, 16));
+    auto w1 = tensor<threadgroup half, dextents<int32_t, 2>, tensor_inline>(
+        weights[1], dextents<int32_t, 2>(32, 16));
+    auto x = tensor((device half *)(A + s.xh_off), dextents<int32_t, 2>((int)s.K, (int)args.T),
+                    array<int, 2>({1, (int)s.K}));
+    mpp::tensor_ops::matmul2d<mpp::tensor_ops::matmul2d_descriptor(16, 16, 32, false, true, false,
+        mpp::tensor_ops::matmul2d_descriptor::mode::multiply_accumulate), execution_simdgroup> mm;
+    auto acc = mm.template get_destination_cooperative_tensor<decltype(x), decltype(w0), float>();
+    half4 vals[4];
+    const uint offset = (lane % 2) * 16;
+    deq16(wr, 30, offset, (thread half *)vals);
+    for (int i = 0; i < 4; ++i) ((threadgroup half4 *)weights[0])[lane * 4 + i] = vals[i];
+    simdgroup_barrier(mem_flags::mem_threadgroup);
+    uint bank = 0;
+    for (uint k = 0; k < s.K; k += 32) {
+        const bool more = k + 32 < s.K;
+        if (more) deq16(wr, 30, k + 32 + offset, (thread half *)vals);
+        auto sx = x.slice(k, 0);
+        if (bank == 0) mm.run(sx, w0, acc); else mm.run(sx, w1, acc);
+        if (more) for (int i = 0; i < 4; ++i)
+            ((threadgroup half4 *)weights[bank ^ 1])[lane * 4 + i] = vals[i];
+        simdgroup_barrier(mem_flags::mem_threadgroup);
+        bank ^= 1;
+    }
+    for (short i = 0; i < acc.get_capacity(); ++i) {
+        if (!acc.is_valid_element(i)) continue;
+        const auto ix = acc.get_multidimensional_index(i);
+        if (ix[1] >= args.T) continue;
+        const ulong dst = (ulong)ix[1] * s.ldo + row + ix[0];
+        if (s.hout) ((device half *)(A + s.out_off))[dst] = half(acc[i]);
+        else A[s.out_off + dst] = float(acc[i]);
+    }
+}
+
 inline ulong cs_branch_base(uint slot, uint branch, uint max_batch) {
     const ulong mb = (ulong) max_batch;
     const ulong sbase = (ulong) slot * mb * 3ul * (ulong) CS_NCH;
